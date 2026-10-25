@@ -1,0 +1,5 @@
+name: cxmiao-gemini-provider
+kind: model-provider
+version: 1.0.0
+description: Native Gemini protocol through cxmiao, reusing Hermes' Gemini client.
+author: cxnaive
