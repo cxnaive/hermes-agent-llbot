@@ -28,12 +28,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from typing import Any, Dict, List
 
-from agent.memory_provider import MemoryProvider
+from agent.memory_provider import MemoryProvider, spawn_context_thread
+from agent.secret_scope import get_secret
 from tools.registry import tool_error
 
 logger = logging.getLogger(__name__)
@@ -48,18 +48,20 @@ def _load_config() -> dict:
     from hermes_constants import get_hermes_home
 
     config = {
-        "api_key": os.environ.get("MEM0_API_KEY", ""),
-        "agent_id": os.environ.get("MEM0_AGENT_ID", "hermes"),
+        "api_key": get_secret("MEM0_API_KEY", ""),
+        "agent_id": get_secret("MEM0_AGENT_ID", "hermes"),
         "rerank": True,
     }
     config_path = get_hermes_home() / "mem0.json"
     if config_path.exists():
         try:
-            file_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(file_cfg, dict):
+                raise ValueError("mem0.json must contain an object")
             config.update({k: v for k, v in file_cfg.items()
                            if v is not None and v != ""})
-        except Exception:
-            pass
+        except (OSError, ValueError):
+            logger.warning("Unable to read Mem0 configuration at %s", config_path, exc_info=True)
     return config
 
 
@@ -127,7 +129,7 @@ class SessionKeyMem0Provider(MemoryProvider):
         return "session-key-mem0"
 
     def is_available(self) -> bool:
-        return bool(os.environ.get("MEM0_API_KEY"))
+        return _load_config().get("api_key", "") != ""
 
     def _get_client(self):
         """Thread-safe mem0 client accessor with lazy init."""
@@ -179,11 +181,11 @@ class SessionKeyMem0Provider(MemoryProvider):
             or "default"
         )
 
-    def _read_filters(self) -> Dict[str, Any]:
+    def _read_filters(self) -> dict[str, Any]:
         """Search/get_all filters — scoped to this chat."""
         return {"user_id": self._scope_id}
 
-    def _write_filters(self) -> Dict[str, Any]:
+    def _write_filters(self) -> dict[str, Any]:
         """Add filters — scoped to this chat + agent attribution."""
         return {"user_id": self._scope_id, "agent_id": self._agent_id}
 
@@ -236,9 +238,9 @@ class SessionKeyMem0Provider(MemoryProvider):
                 self._record_success()
             except Exception as e:
                 self._record_failure()
-                logger.debug("Session-key-mem0 prefetch failed: %s", e)
+                logger.debug("Session-key-mem0 prefetch failed: %s", e, exc_info=True)
 
-        self._prefetch_thread = threading.Thread(target=_run, daemon=True, name="skmem0-prefetch")
+        self._prefetch_thread = spawn_context_thread(_run, name="skmem0-prefetch")
         self._prefetch_thread.start()
 
     # ── Sync (write) ─────────────────────────────────────────────────────
@@ -259,16 +261,16 @@ class SessionKeyMem0Provider(MemoryProvider):
                 self._record_success()
             except Exception as e:
                 self._record_failure()
-                logger.warning("Session-key-mem0 sync failed: %s", e)
+                logger.warning("Session-key-mem0 sync failed: %s", e, exc_info=True)
 
         if self._sync_thread and self._sync_thread.is_alive():
             self._sync_thread.join(timeout=5.0)
-        self._sync_thread = threading.Thread(target=_sync, daemon=True, name="skmem0-sync")
+        self._sync_thread = spawn_context_thread(_sync, name="skmem0-sync")
         self._sync_thread.start()
 
     # ── Tools (agent-initiated) ──────────────────────────────────────────
 
-    def get_tool_schemas(self) -> List[Dict[str, Any]]:
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
         return [PROFILE_SCHEMA, SEARCH_SCHEMA, CONCLUDE_SCHEMA]
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -279,6 +281,7 @@ class SessionKeyMem0Provider(MemoryProvider):
         try:
             client = self._get_client()
         except Exception as e:
+            logger.debug("Session-key-mem0 client initialization failed", exc_info=True)
             return tool_error(str(e))
 
         if tool_name == "mem0_profile":
@@ -291,6 +294,7 @@ class SessionKeyMem0Provider(MemoryProvider):
                 return json.dumps({"result": "\n".join(lines), "count": len(lines)})
             except Exception as e:
                 self._record_failure()
+                logger.debug("Session-key-mem0 profile fetch failed", exc_info=True)
                 return tool_error(f"Failed to fetch profile: {e}")
 
         elif tool_name == "mem0_search":
@@ -313,6 +317,7 @@ class SessionKeyMem0Provider(MemoryProvider):
                 return json.dumps({"results": items, "count": len(items)})
             except Exception as e:
                 self._record_failure()
+                logger.debug("Session-key-mem0 search failed", exc_info=True)
                 return tool_error(f"Search failed: {e}")
 
         elif tool_name == "mem0_conclude":
@@ -329,6 +334,7 @@ class SessionKeyMem0Provider(MemoryProvider):
                 return json.dumps({"result": "Fact stored for this chat."})
             except Exception as e:
                 self._record_failure()
+                logger.debug("Session-key-mem0 write failed", exc_info=True)
                 return tool_error(f"Failed to store: {e}")
 
         return tool_error(f"Unknown tool: {tool_name}")

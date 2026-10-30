@@ -62,7 +62,7 @@ from plugins.memory.supermemory import (
 logger = logging.getLogger(__name__)
 
 
-def _decompose_session_key(session_key: str) -> Dict[str, str]:
+def _decompose_session_key(session_key: str) -> dict[str, str]:
     """Split ``agent:main:<platform>:<chat_type>:<chat_id>[:<user_id>]``.
 
     Best-effort field extraction for template placeholders. Returns "" for
