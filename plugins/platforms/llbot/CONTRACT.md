@@ -4,7 +4,7 @@
 > 本文件是 llbot 的**单一事实来源**：消息处理契约、配置、镜像/媒体处理、以及配套的
 > memory provider 与 fork/升级工作流。改 llbot 前先读这里；改了行为就更新这里。
 
-关联文件：`adapter.py`（I/O + 事件编排）、`onebot.py`（纯协议/序列化）、`plugin.yaml`、
+关联文件：`adapter.py`（事件编排）、`adapter_context.py`（媒体上下文/语音转写）、`adapter_media.py`（媒体缓存和读取）、`adapter_outbound.py`（附件类型及独立发送）、`onebot.py`（纯协议/序列化）、`plugin.yaml`、
 `tests/gateway/test_llbot_adapter.py`（行为锁）、`docs/`（上游 OneBot v11 参考协议文档）。
 
 ---
@@ -26,17 +26,21 @@
   `async_call_llm(task="vision")` auto→主模型；失败/未就绪→`[背景图N]`）+ 末尾**路径图例**
   `背景图N: <缓存路径>`（agent 要细看时自行 `vision_analyze(image_url=<path>)`）。
   开关 `observe_describe_images`（默认 true）。
+- 背景语音由 `observe_transcribe_voice: true`（YAML，默认 false）开启自动 STT，复用全局 `stt.provider`；
+  转写以 `[voice transcript] "内容"` 原位放入观察行。转发内语音沿用此开关，保留节点的发送者/时间；
+  `stt.enabled: false` 时不下载、不转写。转写失败或空音频给出明确标记，失败时保留已缓存的音频路径。
+- 接收时先预留观察行，异步媒体处理不会打乱消息顺序。触发只读取到达触发前的快照，最多额外等待 15 秒；
+  尚未完成的观察行标为处理中，并保留到下一次触发。STT 并发上限 2，同一音频引用短期复用结果。
 
 ### 引用消息（reply-quote）
 - 出站 `get_msg` 取被引用原文，按**原始顺序**渲染（text/图片交错）。**置 `reply_to_text=None`**
   让 gateway 跳过默认 `[Replying to:]` 包装，改由 adapter 把**【用户回复了这条消息 …】…【引用消息结束】**
   围栏块追加到 channel_context（`[now:]` 之后、紧贴 `[New message]`），使 agent 把它当上下文而非指令。
 - `reply_to_message_id` 保留给出站回复用。
-- **引用里的文件/语音**：因 quote 的 segments 来自触发时刻**新鲜的 `get_msg`**（URL 未过期），
-  触发时 `_render_ordered(..., resolve_files=True)` **下载**并在 marker 内给出缓存路径——
-  `[文件:name → <缓存路径>]`、`[语音: <音频已缓存…> <缓存路径>]`，agent 用 `read_file` 读内容。
-  文件/语音**不原生附着**（不进 `media_urls`），只给路径；下载失败回退为裸 `[文件:name]`/`[语音]`。
-  背景消息里的文件**不下载**（可能很大），仅 `[文件:name]`。
+- **引用里的文件/语音**：触发时 `_render_ordered(..., resolve_files=True)` 下载文件/音频。
+  文件标为 `[文件:name → <缓存路径>]`，agent 可用 `read_file` 读取；语音走全局 STT 并原位标为
+  `[voice transcript] "内容"`，不把读取音频二进制当成转写。转写失败明确标注，保留可用的音频路径。
+  文件/语音不进 `media_urls`，避免引用内容被当成触发者刚发来的语音。背景文件不下载，仅 `[文件:name]`。
 
 ### 文件下载（own 触发 + 引用，群聊）
 - **群文件走 `get_group_file_url`**：QQ 群文件是 OneBot `elementType 3`，LLOneBot 的 `get_file`
@@ -64,12 +68,14 @@
 - 触发/引用里的 forward 段经 `get_forward_msg(id)` 展开成**【合并转发消息 · N条 · 仅作上下文】```json …```【合并转发结束】** 围栏：
   每节点 `{n, sender:"昵称 (QQ N)", time:"MM-DD HH:MM:SS", content}`；`content` 纯文本→string、纯嵌套→
   `{"forward":{count,truncated,messages:[…递归…]}}`、混合→list。嵌套深度上限 `_FORWARD_MAX_DEPTH=3`。
-- **own 触发**：围栏进 body；转发内图片原生附着（`[输入图片N]`，接在 own 直发图后连续编号）；文件/语音下载给路径。
-- **引用**：围栏进引用围栏；图片附着（连续编号）；文件/语音下载给路径。
-- **背景**：围栏进观察行；图片**不附着**（`[背景图N: caption]`+图例，现有机制）；文件/语音只给名。
-- 规模上限（`_FORWARD_MAX_NODES=30`/层、`_FORWARD_MAX_NODE_CHARS=500`、` _FORWARD_MAX_TOTAL_CHARS=6000`）超出省略
+- **own 触发**：围栏进 body；转发内图片原生附着（`[输入图片N]`，接在 own 直发图后连续编号）；文件下载给路径，语音 STT 原位放入节点。
+- **引用**：围栏进引用围栏；图片附着（连续编号）；文件下载给路径，语音 STT。
+- **背景**：围栏进观察行；图片不附着（`[背景图N: caption]`+图例）；文件只给名；语音按 `observe_transcribe_voice` 转写。
+- 所有嵌套层的图片路径都返回外层，单个图片只对应一个占位符和路径；背景 caption 在 JSON 字符串内正确转义。
+- 规模上限（`_FORWARD_MAX_NODES=30`/层、`_FORWARD_MAX_NODE_CHARS=500` 节点纯文字、` _FORWARD_MAX_TOTAL_CHARS=6000` 内容预算）超出省略
   （`…(还有N条未显示)` / `…(转发内容过长，已截断)`）；`get_forward_msg` 短 TTL LRU 缓存（含负缓存，
   `_FORWARD_CACHE_TTL=300s`）。**fetch 失败 → `【合并转发消息 · 无法加载（已过期或被删除）】`，绝不 crash。**
+  截短纯文字不切断后续图片/文件/语音标记；超过总预算的节点整体省略，其图片也不附着。
 
 ### poke
 `[戳一戳] {name} 戳了戳你`，上下文与消息触发一致（drain 观察 + `[now:]` + 背景图），仅文本不同。
@@ -85,8 +91,11 @@
 - **outbound [CQ:at]**：出站文本里的 `[CQ:at,qq=N]`（或 `qq=all`）经 `parse_cq_outbound`
   切成**结构化 at 段**（QQ 群里才是真 @）。非 at 的 `[CQ:...]` 保持字面文本（模型控制不了媒体）。
   platform_hint 教模型 `@mention someone with [CQ:at,qq=<number>]` —— 现已兑现。
-- **媒体**：`send_image_file` / `send_voice` / `send_document`；`send_message` 里 `MEDIA:<path>` 经
-  `_send_llbot_via_adapter` 走同一 adapter。
+- **媒体**：`send_image_file` / `send_voice` / `send_video` / `send_document`；`MEDIA:<path>` 经
+  通用 `_send_via_adapter` 走同一 adapter，保留引用和强制文档参数。独立 cron 经插件注册的
+  `OutboundSender.send` 发送，正确解析 `(path, is_voice)` 描述符；媒体成功才返回 `media_delivered`。
+- **目标语法**：插件声明 `group:<id>` / `private:<id>`，可直接用于 `hermes send` 和 cron，数字须为有效 QQ ID。
+- **异步 I/O**：文件缓存、共享卷复制、图片编码均在线程中执行；媒体解析失败保留降级提示并记录异常栈。
 - **运维状态改道**：adapter 实现 `send_or_update_status`——gateway 的状态类消息（`⚠` 压缩失败等 warn/info/progress）
   被改道到 `status_channel`（`private:<qq>` 或 `group:<id>`，前缀 `[运维告警·<来源群>]`）；未配置/格式错则吞掉
   （群聊干净，告警仍在 gateway 日志）。**真实回复走 `send()`，不受影响**。
@@ -106,6 +115,7 @@
 | `observe_allowed_chats` | `LLBOT_OBSERVE_ALLOWED_CHATS` | 空 | observe 白名单（bare 群号或 `group:<id>`） |
 | `observe_max_messages` | `LLBOT_OBSERVE_MAX_MESSAGES` | 50 | observe 缓冲上限 |
 | `observe_describe_images` | `LLBOT_OBSERVE_DESCRIBE_IMAGES` | true | 背景图 describe 开关 |
+| `observe_transcribe_voice` | —（仅 YAML） | false | 背景普通语音与转发内语音 STT，复用全局 STT 配置 |
 | `forward_enabled` / `forward_limit` / `forward_sender_name` | `LLBOT_FORWARD_*` | true / 800 / Hermes | 合并转发 |
 | `status_channel` | `LLBOT_STATUS_CHANNEL` | 空 | 运维告警改道目标（`private:<qq>`/`group:<id>`） |
 | `shared_media_host_dir` / `shared_media_container_dir` | `LLBOT_SHARED_MEDIA_*` | 空 | Docker 共享卷路径映射 |
@@ -139,7 +149,7 @@ git fetch origin
 git rebase origin/main                      # 重放 llbot 提交；冲突仅可能在 tools/send_message_tool.py
 /home/bot/miniconda3/envs/hermes/bin/pip install -e .   # conda 装依赖（跳过 update 的 venv 误装）
 find . -name __pycache__ -type d -prune -exec rm -rf {} +
-/home/bot/miniconda3/envs/hermes/bin/python -m pytest tests/gateway/test_llbot_adapter.py -q
+HERMES_PYTHON=/home/bot/miniconda3/envs/hermes/bin/python scripts/run_tests.sh tests/gateway/test_llbot_adapter.py -q
 hermes config migrate                        # 若有版本迁移（启动时也会自动提示）
 hermes gateway restart
 ```
@@ -194,6 +204,6 @@ GitHub → Settings → Developer settings → Tokens 撤销并换新的。
 
 ## 7. 测试 / 验证
 
-- 单测：`/home/bot/miniconda3/envs/hermes/bin/python -m pytest tests/gateway/test_llbot_adapter.py -q`（当前 144 全绿）。
+- 单测：`HERMES_PYTHON=/home/bot/miniconda3/envs/hermes/bin/python scripts/run_tests.sh tests/gateway/test_llbot_adapter.py tests/gateway/test_llbot_context_media.py tests/gateway/test_llbot_voice_stt_routing.py`。
 - 导入：`python -c "import plugins.platforms.llbot.adapter"`。
 - 端到端：QQ 群触发观察/引用/@、长回复合并转发、`[CQ:at]` 真 @、运维告警改道 `status_channel`。

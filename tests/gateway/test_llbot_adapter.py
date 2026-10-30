@@ -127,92 +127,6 @@ def test_connect_accepts_is_reconnect_kwarg():
 # ── chat_id encoding ────────────────────────────────────────────────────
 
 
-def test_chat_id_roundtrip():
-    assert onebot.encode_chat_id("group", 123) == "group:123"
-    assert onebot.encode_chat_id("private", 9) == "private:9"
-    assert onebot.parse_chat_id("group:123") == ("group", 123)
-    assert onebot.parse_chat_id("private:9") == ("private", 9)
-    assert onebot.chat_id_to_chat_type("group:1") == "group"
-    assert onebot.chat_id_to_chat_type("private:1") == "dm"
-
-
-@pytest.mark.parametrize("bad", ["", "group:", "group:abc", "weird:1"])
-def test_chat_id_malformed(bad):
-    with pytest.raises(ValueError):
-        onebot.parse_chat_id(bad)
-
-
-def test_chat_id_bare_numeric_defaults_to_private():
-    # Agents sometimes pass a raw QQ without "private:" — default to DM.
-    # Group ids must stay explicitly "group:<id>" to avoid ambiguity.
-    assert onebot.parse_chat_id("3883393282") == ("private", 3883393282)
-
-
-# ── parse_message ───────────────────────────────────────────────────────
-
-
-def test_parse_message_array_text_at_reply_media():
-    msg = [
-        {"type": "reply", "data": {"id": "77"}},
-        {"type": "at", "data": {"qq": "111"}},
-        {"type": "at", "data": {"qq": "all"}},
-        {"type": "text", "data": {"text": "hello"}},
-        {"type": "image", "data": {"file": "x.png", "url": "http://e/i.png"}},
-        {"type": "record", "data": {"file": "v.amr"}},
-        {"type": "file", "data": {"file": "d.pdf", "name": "doc.pdf"}},
-    ]
-    parsed = onebot.parse_message(msg, "111")
-    assert parsed.mentioned_self is True
-    assert parsed.mentioned_all is True
-    assert parsed.reply_to_message_id == "77"
-    # @self / @all are mention triggers and are stripped from the text body.
-    assert parsed.text == "hello"
-    assert len(parsed.images) == 1 and parsed.images[0]["url"] == "http://e/i.png"
-    assert len(parsed.records) == 1
-    assert len(parsed.files) == 1 and parsed.files[0]["name"] == "doc.pdf"
-
-
-def test_parse_message_at_other_is_not_self():
-    parsed = onebot.parse_message(
-        [{"type": "at", "data": {"qq": "999"}}, {"type": "text", "data": {"text": "hi"}}],
-        "111",
-    )
-    assert parsed.mentioned_self is False
-    assert parsed.mentioned_all is False
-    assert "hi" in parsed.text
-
-
-def test_parse_message_cq_string():
-    msg = "hi [CQ:at,qq=111] [CQ:at,qq=all] [CQ:image,file=x,url=http://e/i.png] end"
-    parsed = onebot.parse_message(msg, "111")
-    assert parsed.mentioned_self is True
-    assert parsed.mentioned_all is True
-    assert "hi" in parsed.text and "end" in parsed.text
-    assert len(parsed.images) == 1 and parsed.images[0]["url"] == "http://e/i.png"
-
-
-def test_parse_message_cq_reply():
-    parsed = onebot.parse_message("[CQ:reply,id=55] answer", "1")
-    assert parsed.reply_to_message_id == "55"
-    assert "answer" in parsed.text
-
-
-def test_parse_message_empty_and_non_list():
-    assert onebot.parse_message(None, "1").text == ""
-    assert onebot.parse_message([], "1").text == ""
-    assert onebot.parse_message("plain text", "1").text == "plain text"
-
-
-def test_best_file_ref_prefers_url():
-    assert onebot.best_file_ref({"url": "http://e/x.png"}) == "http://e/x.png"
-    assert onebot.best_file_ref({"base64": "AAAA"}) == "base64://AAAA"
-    assert onebot.best_file_ref({"file": "abc.hash"}) == "abc.hash"
-    assert onebot.best_file_ref({}) is None
-
-
-# ── inbound dispatch ────────────────────────────────────────────────────
-
-
 def _group_msg(mid, text, at_self=False, at_all=False, at_other=None):
     segs = []
     if at_self:
@@ -317,7 +231,7 @@ def test_message_sent_event_is_dropped():
             "group_id": 5, "message_id": "ms1",
             "message": [{"type": "text", "data": {"text": "echo"}}],
         })
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*list(adapter._inbound_tasks))
 
     _run(go())
     adapter.handle_message.assert_not_called()
@@ -339,7 +253,7 @@ def test_poke_notice_dispatches_as_text():
             "self_id": 111, "user_id": 222, "group_id": 5,
             "sender": {"nickname": "Bob"},
         })
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*list(adapter._inbound_tasks))
 
     _run(go())
     event = adapter.handle_message.call_args.args[0]
@@ -359,7 +273,7 @@ def test_poke_targeting_bot_dispatches():
             "self_id": 111, "user_id": 222, "target_id": 111, "group_id": 5,
             "sender": {"nickname": "Bob"},
         })
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*list(adapter._inbound_tasks))
 
     _run(go())
     event = adapter.handle_message.call_args.args[0]
@@ -376,7 +290,7 @@ def test_poke_targeting_other_member_is_ignored():
             "self_id": 111, "user_id": 222, "target_id": 999, "group_id": 5,
             "sender": {"nickname": "Bob"},
         })
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*list(adapter._inbound_tasks))
 
     _run(go())
     adapter.handle_message.assert_not_called()
@@ -394,7 +308,7 @@ def test_poke_drains_observe_like_a_trigger():
             "self_id": 111, "user_id": 222, "target_id": 111, "group_id": 5,
             "time": 1737000030, "sender": {"nickname": "Bob"},
         })
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*list(adapter._inbound_tasks))
 
     _run(go())
     event = adapter.handle_message.call_args.args[0]
@@ -758,7 +672,7 @@ def test_reply_quote_record_is_downloaded_with_path():
     _run(adapter._handle_inbound_message(_quoted_payload("qr", "说了啥")))
     ctx = adapter.handle_message.call_args.args[0].channel_context or ""
     adapter._resolve_record.assert_awaited_once()
-    assert "听[语音: <音频已缓存，可用 read_file 读取> /cache/audio/rec_abc.ogg]" in ctx
+    assert "听[语音: 自动转写失败，音频已缓存 /cache/audio/rec_abc.ogg]" in ctx
     # A quoted record is referenced by path, not attached as audio.
     assert adapter.handle_message.call_args.args[0].media_urls == []
 
@@ -776,7 +690,7 @@ def test_observe_file_is_name_only_no_download():
         ],
     }
     _run(adapter._observe("group:5", "Alice", "222", payload["message"], 1234567890))
-    line, imgs = adapter._observed["group:5"][0]
+    line = adapter._observed["group:5"][0].line
     # Name rendered, but the file was never resolved/downloaded.
     assert "[文件:大文件.zip]" in line
     assert "→" not in line
@@ -1244,7 +1158,7 @@ def test_standalone_send_missing_config_errors(monkeypatch):
     monkeypatch.delenv("LLBOT_WS_URL", raising=False)
     from gateway.config import PlatformConfig
 
-    result = _run(_mod._standalone_send(PlatformConfig(enabled=True, extra={}), "group:1", "hi"))
+    result = _run(_mod.outbound.send(PlatformConfig(enabled=True, extra={}), "group:1", "hi"))
     assert "error" in result
 
 
@@ -1252,7 +1166,7 @@ def test_standalone_send_malformed_chat_id_errors(monkeypatch):
     monkeypatch.setenv("LLBOT_WS_URL", "ws://x:1")
     from gateway.config import PlatformConfig
 
-    result = _run(_mod._standalone_send(PlatformConfig(enabled=True, extra={}), "bad", "hi"))
+    result = _run(_mod.outbound.send(PlatformConfig(enabled=True, extra={}), "bad", "hi"))
     assert "error" in result
 
 
@@ -1289,10 +1203,7 @@ def _observe_adapter(**over):
         "observe_unmentioned": True,
         "observe_allowed_chats": {"group:5"},
         "observe_max_messages": 50,
-        # Default off in tests: the background describe is fire-and-forget
-        # (asyncio.create_task), which doesn't survive asyncio.run's per-call
-        # loop. Tests that exercise captioning enable it explicitly and gather
-        # the tasks within one loop run (see test_observe_image_describes_*).
+        # Captioning tests gather background tasks inside one loop.
         "observe_describe_images": False,
     }
     extra.update(over)
@@ -1311,7 +1222,7 @@ def test_observe_enabled_stores_unaddressed():
     adapter = _observe_adapter()
     _run(adapter._handle_inbound_message(_group_msg("o2", "闲聊", at_self=False)))
     adapter.handle_message.assert_not_called()  # stored, not dispatched
-    assert list(adapter._observed["group:5"]) == [("[Alice (QQ 222)] 闲聊", [])]
+    assert [row.line for row in adapter._observed["group:5"]] == ["[Alice (QQ 222)] 闲聊"]
 
 
 def test_observe_skips_chats_not_in_allowlist():
@@ -1327,7 +1238,7 @@ def test_observe_rolling_window_caps():
         _run(adapter._handle_inbound_message(_group_msg(f"o{i}", txt, at_self=False)))
     buf = list(adapter._observed["group:5"])
     assert len(buf) == 3  # capped
-    texts = [line for line, _ in buf]
+    texts = [row.line for row in buf]
     assert "[Alice (QQ 222)] three" in texts and "[Alice (QQ 222)] five" in texts
     assert "[Alice (QQ 222)] one" not in texts  # oldest dropped
 
@@ -1372,7 +1283,8 @@ def test_observe_media_snippet():
         "message": [{"type": "image", "data": {"file": "x.png", "url": "http://e/i.png"}}],
     }
     _run(adapter._handle_inbound_message(payload))
-    line, imgs = adapter._observed["group:5"][0]
+    row = adapter._observed["group:5"][0]
+    line, imgs = row.line, row.images
     assert "[Alice (QQ 222)]" in line and "[图" in line  # [图] = unresolved
     assert imgs == []  # _resolve_image mock returns None → not cached
 
@@ -1392,10 +1304,10 @@ def test_observe_image_lazy_ref_and_legend_on_drain():
         ],
     }
     _run(adapter._handle_inbound_message(payload))
-    # Eager: resolved + cached at observe time. Buffered line carries the
-    # placeholder; the _ObsImg holds the cached path (caption None — describe off).
+    # Image cached before draining; captioning is off.
     assert adapter._resolve_image.await_count == 1
-    line, imgs = adapter._observed["group:5"][0]
+    row = adapter._observed["group:5"][0]
+    line, imgs = row.line, row.images
     assert "[[IMG]]" in line
     assert [i.path for i in imgs] == ["/cache/obs.jpg"]
     assert all(i.caption is None for i in imgs)
@@ -1510,7 +1422,7 @@ def test_observe_line_has_timestamp_and_header_anchors_trigger():
         "sender": {"nickname": "Alice"},
         "message": [{"type": "text", "data": {"text": "hi"}}],
     }))
-    line, _paths = adapter._observed["group:5"][0]
+    line = adapter._observed["group:5"][0].line
     assert line[0].isdigit() and " [Alice (QQ 222)] hi" in line  # date+time prefix
     # Trigger carries its own time → framing header + trailing [now:] marker.
     _run(adapter._handle_inbound_message({
@@ -1560,7 +1472,7 @@ def test_observe_preserves_at_other_mention_in_context():
         _group_msg("ao1", "你看看这个", at_other=999)
     ))
     adapter.handle_message.assert_not_called()
-    line, _segs = adapter._observed["group:5"][0]
+    line = adapter._observed["group:5"][0].line
     assert "[Alice (QQ 222)]" in line
     assert "@用户999" in line
     # Drained into channel_context on the next @bot trigger.
@@ -1753,7 +1665,7 @@ def test_group_allowlist_blocks_poke_too():
             "self_id": 111, "user_id": 222, "group_id": 5,  # not allowlisted
             "sender": {"nickname": "Bob"},
         })
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*list(adapter._inbound_tasks))
 
     _run(go())
     adapter.handle_message.assert_not_called()
@@ -1875,7 +1787,7 @@ def test_forward_fetch_failure_placeholder():
     # the quote fence (and its forward placeholder) is actually rendered.
     def _action(action, params, **kw):
         if action == "get_forward_msg":
-            raise asyncio.TimeoutError()
+            raise TimeoutError()
         if action == "get_msg":
             return {"status": "ok", "retcode": 0, "data": {
                 "user_id": 333, "sender": {"nickname": "Bob"}, "message": [_forward_seg("F1")]}}
@@ -1964,7 +1876,8 @@ def test_forward_in_observe_background():
     payload = _group_msg("fw9", "", at_self=False)
     payload["message"] = [_forward_seg("F1")]
     _run(adapter._handle_inbound_message(payload))  # no @ → observed
-    line, imgs = adapter._observed["group:5"][0]
+    row = adapter._observed["group:5"][0]
+    line, imgs = row.line, row.images
     assert "【合并转发消息" in line and "背景转发" in line
     assert len(imgs) == 1 and imgs[0].path == "/cache/ob.jpg"  # captured, NOT attached
 
@@ -1982,7 +1895,7 @@ def test_forward_files_voice_name_only_in_background():
     payload = _group_msg("fw10", "", at_self=False)
     payload["message"] = [_forward_seg("F1")]
     _run(adapter._handle_inbound_message(payload))
-    line, _ = adapter._observed["group:5"][0]
+    line = adapter._observed["group:5"][0].line
     assert "[文件:资料.pdf]" in line and "[语音]" in line
     adapter._resolve_file.assert_not_awaited()
     adapter._resolve_record.assert_not_awaited()

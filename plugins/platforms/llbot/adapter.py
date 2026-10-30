@@ -48,8 +48,8 @@ from gateway.platforms.base import (
 from gateway.config import Platform
 
 
-def _load_onebot():
-    """Load the sibling onebot.py independent of package context.
+def _load_sibling(name):
+    """Load a sibling module independent of package context.
 
     The test harness imports adapter.py in isolation via
     ``_plugin_adapter_loader`` (no parent package), so a plain
@@ -59,11 +59,11 @@ def _load_onebot():
     """
     import sys
 
-    mod_name = "llbot_onebot"
-    path = Path(__file__).resolve().parent / "onebot.py"
+    mod_name = f"llbot_{name}"
+    path = Path(__file__).resolve().parent / f"{name}.py"
     spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load onebot.py from {path}")
+        raise ImportError(f"Cannot load {name} from {path}")
     mod = importlib.util.module_from_spec(spec)
     # Register BEFORE exec: Python 3.11's dataclass machinery looks up
     # ``sys.modules[cls.__module__]`` while processing fields, and raises
@@ -77,7 +77,10 @@ def _load_onebot():
     return mod
 
 
-onebot = _load_onebot()
+onebot = _load_sibling("onebot")
+context_media = _load_sibling("adapter_context")
+outbound = _load_sibling("adapter_outbound").OutboundSender(onebot)
+media_io = _load_sibling("adapter_media")
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +100,7 @@ except ImportError:  # pragma: no cover - exercised via check_requirements
 # Constants
 # ---------------------------------------------------------------------------
 
-RECONNECT_BACKOFF: Tuple[int, ...] = (2, 5, 10, 30, 60)
+RECONNECT_BACKOFF: tuple[int, ...] = (2, 5, 10, 30, 60)
 MAX_RECONNECT_ATTEMPTS = 100
 CONNECT_TIMEOUT_SECONDS = 20.0
 DEFAULT_ACTION_TIMEOUT = 20.0
@@ -111,39 +114,6 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _outbound_file_ref(host_path: str, host_dir: str, container_dir: str) -> str:
-    """Translate a host file path into a OneBot ``file://`` ref llbot can read.
-
-    Used for outbound media when llbot runs in a Docker container and Hermes on
-    the host, sharing a volume mounted at ``container_dir`` (llbot side) /
-    ``host_dir`` (Hermes side). With both dirs empty (same-host deployment),
-    the path is used as-is.
-
-    Files already inside the shared volume get a prefix swap; files outside are
-    copied into the shared volume first, then the container-side path is used.
-    Shared by the in-process adapter and the out-of-process standalone sender.
-    """
-    host_path = str(host_path)
-    if not host_dir or not container_dir:
-        return onebot.build_file_ref(host_path)
-    import shutil
-
-    shared_host = os.path.abspath(host_dir)
-    abs_host = os.path.abspath(host_path)
-    if abs_host == shared_host or abs_host.startswith(shared_host + os.sep):
-        rel = os.path.relpath(abs_host, shared_host)
-        return onebot.build_file_ref(os.path.join(container_dir, rel))
-    try:
-        dest_dir = Path(host_dir)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / f"{uuid.uuid4().hex[:8]}_{Path(host_path).name}"
-        shutil.copy2(host_path, dest)
-        return onebot.build_file_ref(os.path.join(container_dir, dest.name))
-    except Exception as exc:
-        logger.warning("[LLBot] failed to stage %s into shared media: %s", host_path, exc)
-        return onebot.build_file_ref(host_path)
 
 
 # ---------------------------------------------------------------------------
@@ -206,13 +176,13 @@ class _ForwardCacheEntry:
     re-fetched on every render within the TTL.
     """
 
-    messages: Optional[List[dict]]
+    messages: Optional[list[dict]]
     fetched_at: float
 
 
 def _forward_cache_get(
-    cache: "OrderedDict[str, _ForwardCacheEntry]", fid: str
-) -> Tuple[bool, Optional[List[dict]]]:
+    cache: OrderedDict[str, _ForwardCacheEntry], fid: str
+) -> tuple[bool, Optional[list[dict]]]:
     """Return ``(hit, messages_or_None)``; prune the entry if expired.
 
     ``hit=True`` with ``messages=None`` is a cached negative — the caller must
@@ -229,7 +199,7 @@ def _forward_cache_get(
 
 
 def _forward_cache_put(
-    cache: "OrderedDict[str, _ForwardCacheEntry]", fid: str, messages: Optional[List[dict]]
+    cache: OrderedDict[str, _ForwardCacheEntry], fid: str, messages: Optional[list[dict]]
 ) -> None:
     """Insert/refresh an entry and LRU-evict to ``_FORWARD_CACHE_MAX``."""
     cache[fid] = _ForwardCacheEntry(messages=messages, fetched_at=time.monotonic())
@@ -266,41 +236,6 @@ def _renumber_placeholders(text: str, start_n: int) -> str:
     return re.sub(re.escape(_IMG_PLACEHOLDER), _sub, text)
 
 
-def _render_observe_image_refs(
-    line: str, imgs: List["_ObsImg"], start_n: int
-) -> Tuple[str, int, List[Tuple[int, str]]]:
-    """Replace each ``[[IMG]]`` in ``line`` with a background-image marker.
-
-    ``imgs`` are the observed images in the order their ``[[IMG]]``
-    placeholders appear (guaranteed by ``_render_ordered``: one placeholder
-    per resolved image, in segment order). Each becomes
-    ``[背景图{n}: {caption}]`` (caption set) or ``[背景图{n}]`` (None).
-
-    Returns ``(new_line, next_n, legend_entries)`` where ``legend_entries`` is
-    ``[(n, path), ...]`` for the path legend, and ``next_n`` is ``start_n`` +
-    the number of placeholders replaced (for continuing the counter).
-    """
-    if _IMG_PLACEHOLDER not in line or not imgs:
-        return line, start_n, []
-    parts = line.split(_IMG_PLACEHOLDER)  # K placeholders → K+1 segments
-    out = [parts[0]]
-    n = start_n
-    legend: List[Tuple[int, str]] = []
-    for i, img in enumerate(imgs):
-        n += 1
-        legend.append((n, img.path))
-        if img.caption:
-            out.append(f"[背景图{n}: {img.caption}]")
-        else:
-            out.append(f"[背景图{n}]")
-        out.append(parts[i + 1] if i + 1 < len(parts) else "")
-    # Fewer paths than placeholders (shouldn't happen) — leave the rest as-is.
-    for extra in parts[len(imgs) + 1:]:
-        out.append(_IMG_PLACEHOLDER)
-        out.append(extra)
-    return "".join(out), n, legend
-
-
 def _fmt_time(ts: Any) -> str:
     """Format a Unix-seconds timestamp as local ``MM-DD HH:MM:SS`` (``''`` if invalid).
 
@@ -320,7 +255,10 @@ def _fmt_time(ts: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-class LLBotAdapter(BasePlatformAdapter):
+class LLBotAdapter(context_media.ContextSegmentRendererMixin, media_io.MediaResolverMixin, BasePlatformAdapter):
+    _protocol = onebot
+    _outbound_sender = outbound
+
     """Forward-WebSocket OneBot v11 adapter for LLBot."""
 
     def __init__(self, config, **kwargs):
@@ -366,7 +304,10 @@ class LLBotAdapter(BasePlatformAdapter):
         # burst of images arrives). ``_describe_tasks`` holds fire-and-forget
         # task refs so the GC doesn't reap them mid-flight.
         self._describe_sem = asyncio.Semaphore(3)
-        self._describe_tasks: Set[asyncio.Task] = set()
+        self._describe_tasks: set[asyncio.Task] = set()
+        self._inbound_tasks: set[asyncio.Task] = set()
+        self.observe_transcribe_voice = bool(extra.get("observe_transcribe_voice", False))
+        self._context_voice = context_media.ContextVoiceTranscriber()
         # Operational status (warn/info/progress — compression failures, etc.)
         # that the gateway would otherwise post into the originating chat is
         # redirected here via send_or_update_status. Accepts ``private:<qq>``
@@ -437,16 +378,16 @@ class LLBotAdapter(BasePlatformAdapter):
         self._listen_task: Optional[asyncio.Task] = None
         self._self_id: str = ""
         # echo -> Future for in-flight action calls
-        self._pending: Dict[str, asyncio.Future] = {}
+        self._pending: dict[str, asyncio.Future] = {}
         # LRU dedup of inbound message_ids (OneBot redelivers on reconnect)
-        self._seen: "OrderedDict[str, None]" = OrderedDict()
+        self._seen: OrderedDict[str, None] = OrderedDict()
         # Mode B observed-chatter buffers: chat_id -> rolling window of recent
         # unaddressed group messages (drained into channel_context on trigger).
-        self._observed: Dict[str, deque] = {}
+        self._observed: dict[str, deque] = {}
         # get_forward_msg results keyed by forward id, short TTL + LRU: the
         # same card is often quoted/observed repeatedly within a drain, and a
         # nested id would otherwise be refetched per render.
-        self._forward_cache: "OrderedDict[str, _ForwardCacheEntry]" = OrderedDict()
+        self._forward_cache: OrderedDict[str, _ForwardCacheEntry] = OrderedDict()
 
     @property
     def name(self) -> str:  # type: ignore[override]
@@ -522,6 +463,13 @@ class LLBotAdapter(BasePlatformAdapter):
                 pass
             self._listen_task = None
         await self._cleanup_ws()
+        tasks = [*self._inbound_tasks, *self._describe_tasks]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._inbound_tasks.clear()
+        self._describe_tasks.clear()
+        await self._context_voice.close()
         self._release_platform_lock()
         logger.info("[LLBot] disconnected")
 
@@ -531,13 +479,13 @@ class LLBotAdapter(BasePlatformAdapter):
             try:
                 await self._ws.close()
             except Exception:
-                pass
+                logger.debug("[LLBot] WebSocket close failed", exc_info=True)
         self._ws = None
         if self._session and not self._session.closed:
             try:
                 await self._session.close()
             except Exception:
-                pass
+                logger.debug("[LLBot] session close failed", exc_info=True)
         self._session = None
         self._fail_pending("Disconnected")
 
@@ -566,7 +514,7 @@ class LLBotAdapter(BasePlatformAdapter):
             except Exception as exc:
                 if not self._running:
                     return
-                logger.warning("[LLBot] read loop error: %s", exc)
+                logger.warning("[LLBot] read loop error: %s", exc, exc_info=True)
                 self._fail_pending("Connection interrupted")
                 if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
                     logger.error("[LLBot] max reconnect attempts reached")
@@ -585,7 +533,7 @@ class LLBotAdapter(BasePlatformAdapter):
                     backoff_idx = 0
                     logger.info("[LLBot] reconnected")
                 except Exception as reopen_exc:
-                    logger.warning("[LLBot] reconnect failed: %s", reopen_exc)
+                    logger.warning("[LLBot] reconnect failed: %s", reopen_exc, exc_info=True)
                     backoff_idx += 1
 
     async def _read_events(self) -> None:
@@ -596,7 +544,7 @@ class LLBotAdapter(BasePlatformAdapter):
             if msg.type == aiohttp.WSMsgType.TEXT:
                 try:
                     payload = msg.json()
-                except Exception:
+                except ValueError:
                     logger.debug("[LLBot] non-JSON WS frame dropped")
                     continue
                 if onebot.is_response(payload):
@@ -618,6 +566,11 @@ class LLBotAdapter(BasePlatformAdapter):
 
     # ── Event dispatch ────────────────────────────────────────────────────
 
+    def _start_inbound_task(self, coroutine) -> None:
+        task = asyncio.create_task(coroutine)
+        self._inbound_tasks.add(task)
+        task.add_done_callback(self._inbound_tasks.discard)
+
     def _dispatch_event(self, payload: dict) -> None:
         post_type = payload.get("post_type")
         # Every event carries self_id; latch it so mention detection works
@@ -628,20 +581,18 @@ class LLBotAdapter(BasePlatformAdapter):
 
         if post_type == "meta_event":
             self._on_meta_event(payload)
-        elif post_type == "message":
-            asyncio.create_task(self._on_message(payload))
-        elif post_type == "message_sent":
-            # Bot's own outbound message echoed back — drop to avoid loops.
             return
-        elif post_type == "notice":
-            if payload.get("notice_type") == "notify" and payload.get("sub_type") == "poke":
-                asyncio.create_task(self._on_poke(payload))
-            else:
-                logger.debug("[LLBot] notice ignored: %s", payload.get("notice_type"))
-        elif post_type == "request":
-            logger.debug("[LLBot] request ignored: %s", payload.get("request_type"))
+        handler = {"message": self._on_message, "notice": self._on_notice}.get(post_type)
+        if handler:
+            self._start_inbound_task(handler(payload))
+        elif post_type != "message_sent":
+            logger.debug("[LLBot] event ignored: %s", post_type)
+
+    async def _on_notice(self, payload):
+        if payload.get("notice_type") == "notify" and payload.get("sub_type") == "poke":
+            await self._on_poke(payload)
         else:
-            logger.debug("[LLBot] unknown post_type: %s", post_type)
+            logger.debug("[LLBot] notice ignored: %s", payload.get("notice_type"))
 
     def _on_meta_event(self, payload: dict) -> None:
         meta = payload.get("meta_event_type")
@@ -724,33 +675,9 @@ class LLBotAdapter(BasePlatformAdapter):
             chat_type = "dm"
             chat_name = user_name or chat_id
 
+        observed_rows = list(self._observed.pop(chat_id, ()))
         speaker = f"{user_name} (QQ {user_id})" if user_id else user_name
-        if message_type == "group":
-            # Surface the mention signal to the agent. @self / @all are stripped
-            # from the body (they're require_mention triggers, not content), so
-            # without this prefix the agent couldn't tell a @bot ping from an
-            # @everyone — both pass the group gate. @others stay inline in the
-            # text (e.g. "@张三"), so the agent already sees who else was tagged.
-            # Mentioner label with QQ number, consistent with observe lines and
-            # quoted messages (``昵称 (QQ <id>)``) so the agent knows who triggered
-            # it by QQ, not just nickname. (The gateway also prefixes the speaker
-            # name for shared group sessions; the QQ here is the part that carries.)
-            if parsed.mentioned_all:
-                mention_note = f"[{speaker} @全体成员]"
-            elif parsed.mentioned_self:
-                mention_note = f"[{speaker} @你]"
-            elif _wake_match:
-                mention_note = f"[{speaker} 提到了你]"
-            else:
-                mention_note = ""
-        else:
-            # DMs carry no mention gate, so without a prefix the agent sees
-            # bare text with NO sender identity at all — it can't match the
-            # speaker against QQ-numbered rules (e.g. who is the admin). Label
-            # the sender in the same ``昵称 (QQ <id>)`` form used everywhere
-            # else (mention notes, observe lines, quotes) so identity checks
-            # key off the QQ number, not the spoofable nickname.
-            mention_note = f"[{speaker}]"
+        mention_note = context_media.speaker_note(speaker, message_type, parsed, _wake_match)
 
         body = parsed.text
         # Don't prefix slash commands with the mention note — get_command()
@@ -759,62 +686,10 @@ class LLBotAdapter(BasePlatformAdapter):
         if mention_note and not body.startswith("/"):
             body = f"{mention_note} {body}".strip()
 
-        media_urls: List[str] = []
-        media_types: List[str] = []
-        text_parts: List[str] = [body] if body else []
-        own_image_count = 0  # images in the trigger message itself (pos 1..N)
-
-        for img in parsed.images:
-            path = await self._resolve_image(img)
-            if path:
-                media_urls.append(path)
-                media_types.append("image/jpeg")
-                own_image_count += 1
-        # Label own images in the 输入图片 namespace (positions 1..K) so the
-        # agent can name them and quote-image numbering (K+1..) stays
-        # contiguous. Skipped for slash commands (parsed on a leading "/").
-        if own_image_count and not body.startswith("/"):
-            text_parts.append(
-                " ".join(f"[输入图片{i + 1}]" for i in range(own_image_count))
-            )
-        for rec in parsed.records:
-            path = await self._resolve_record(rec)
-            if path:
-                media_urls.append(path)
-                media_types.append("audio/ogg")
-        # Group id for group-file downloads (get_group_file_url needs it; the
-        # generic get_file rejects group files). None for DMs.
-        gid: Optional[int] = None
-        if chat_type == "group":
-            try:
-                gid = onebot.parse_chat_id(chat_id)[1]
-            except ValueError:
-                gid = None
-        for fdata in parsed.files:
-            path = await self._resolve_file(fdata, group_id=gid)
-            if path:
-                fname = fdata.get("name") or fdata.get("file") or "file"
-                text_parts.append(f"[file: {fname} ({path})]")
-
-        # 合并转发 segments in the trigger itself. parse_message DROPS forward
-        # segments (it only buckets text/at/reply/image/record/file), so extract
-        # + render them here. Files/voice inside are downloaded (own-trigger =
-        # direct input); images inside are native-attached in the 输入图片
-        # namespace, numbered contiguously AFTER own direct images (their
-        # [[IMG]] placeholders are renumbered inline below, starting at
-        # own_image_count+1 — the label line above only covers own DIRECT ones).
-        fwd_image_count = 0  # images inside forward cards (pos K+1..K+F)
-        for fkind, fdata in onebot.iter_message_segments(payload.get("message")):
-            if fkind != "forward":
-                continue
-            block, fimgs = await self._render_forward_block(
-                fdata.get("id"), resolve_files=True, group_id=gid
-            )
-            if fimgs:
-                media_urls.extend(fimgs)
-                media_types.extend(["image/jpeg"] * len(fimgs))
-                fwd_image_count += len(fimgs)
-            text_parts.append(block)
+        gid = onebot.parse_chat_id(chat_id)[1] if chat_type == "group" else None
+        text_parts, media_urls, media_types, own_image_count, fwd_image_count = await self._collect_trigger_media(
+            parsed, payload, body, gid,
+        )
 
         # Resolve a reply/quote. OneBot's ``reply`` segment carries only the
         # quoted message's id, so fetch its content via ``get_msg`` and render
@@ -832,8 +707,7 @@ class LLBotAdapter(BasePlatformAdapter):
                 q_message, q_display = quoted
                 # resolve_files=True: the quote's segments come from a FRESH
                 # get_msg at trigger time, so file/record URLs are live —
-                # download them now and surface their cached paths inline so
-                # the agent can read the file / voice the user replied to.
+                # cache files and transcribe voice inline, retaining attribution.
                 tokens = await self._render_ordered(q_message, resolve_files=True, group_id=gid)
                 for _chunk, q_path in tokens:
                     if q_path:
@@ -860,7 +734,7 @@ class LLBotAdapter(BasePlatformAdapter):
         # are NOT attached — they're described to text ([背景图N: <caption>])
         # with a path legend (see _drain_observed_context). Shared with
         # _handle_poke so a poke surfaces the same context.
-        observed_context = self._drain_observed_context(chat_id, payload.get("time"))
+        observed_context = await self._drain_observed_context(chat_id, payload.get("time"), observed_rows)
         # Append the fenced reply-quote to channel_context (after [now:]) so it
         # sits adjacent to [New message].
         if reply_quote_fence:
@@ -914,6 +788,60 @@ class LLBotAdapter(BasePlatformAdapter):
         await self.handle_message(event)
 
     # ── Mode B: observe unaddressed group chatter ─────────────────────────
+
+    async def _collect_trigger_media(self, parsed, payload, body, gid):
+        media_urls: list[str] = []
+        media_types: list[str] = []
+        text_parts: list[str] = [body] if body else []
+        own_image_count = 0  # images in the trigger message itself (pos 1..N)
+
+        for img in parsed.images:
+            path = await self._resolve_image(img)
+            if path:
+                media_urls.append(path)
+                media_types.append("image/jpeg")
+                own_image_count += 1
+        # Label own images in the 输入图片 namespace (positions 1..K) so the
+        # agent can name them and quote-image numbering (K+1..) stays
+        # contiguous. Skipped for slash commands (parsed on a leading "/").
+        if own_image_count and not body.startswith("/"):
+            text_parts.append(
+                " ".join(f"[输入图片{i + 1}]" for i in range(own_image_count))
+            )
+        for rec in parsed.records:
+            path = await self._resolve_record(rec)
+            if path:
+                media_urls.append(path)
+                media_types.append("audio/ogg")
+        # Group id for group-file downloads (get_group_file_url needs it; the
+        # generic get_file rejects group files). None for DMs.
+        for fdata in parsed.files:
+            path = await self._resolve_file(fdata, group_id=gid)
+            if path:
+                fname = fdata.get("name") or fdata.get("file") or "file"
+                text_parts.append(f"[file: {fname} ({path})]")
+
+        # 合并转发 segments in the trigger itself. parse_message DROPS forward
+        # segments (it only buckets text/at/reply/image/record/file), so extract
+        # + render them here. Files are cached, voice transcribed in its node;
+        # images inside are native-attached in the 输入图片
+        # namespace, numbered contiguously AFTER own direct images (their
+        # [[IMG]] placeholders are renumbered inline below, starting at
+        # own_image_count+1 — the label line above only covers own DIRECT ones).
+        fwd_image_count = 0  # images inside forward cards (pos K+1..K+F)
+        for fkind, fdata in onebot.iter_message_segments(payload.get("message")):
+            if fkind != "forward":
+                continue
+            block, fimgs = await self._render_forward_block(
+                fdata.get("id"), resolve_files=True, group_id=gid
+            )
+            if fimgs:
+                media_urls.extend(fimgs)
+                media_types.extend(["image/jpeg"] * len(fimgs))
+                fwd_image_count += len(fimgs)
+            text_parts.append(block)
+
+        return text_parts, media_urls, media_types, own_image_count, fwd_image_count
 
     @staticmethod
     def _parse_chat_set(raw) -> set:
@@ -972,44 +900,40 @@ class LLBotAdapter(BasePlatformAdapter):
     async def _observe(
         self, chat_id: str, user_name: str, user_id: str, message: Any, ts: Any = None
     ) -> None:
-        """Append an unaddressed group message to the rolling context buffer.
+        """Reserve arrival order before asynchronous downloads, forward expansion and STT.
 
-        Renders an ordered inline snippet (text interleaved with ``[[IMG]]``
-        placeholders / ``[语音]`` / ``[文件:name]`` markers) prefixed with the
-        message's local timestamp, and **eagerly resolves + caches images at
-        receive time**. Rationale: QQ image URLs expire fast, so resolving when
-        the message arrives (freshest URL) is reliable; deferring to drain
-        risks hitting dead URLs. The cached file lives in the image cache
-        (~/.hermes/cache/images/), which Hermes prunes hourly for files older
-        than 24h — plenty of headroom for the observe→drain window.
-
-        Background images are NOT natively attached (attaching them made the
-        agent summarize the background instead of answering the trigger).
-        Instead each is described to a short text caption in a
-        fire-and-forget task (``_describe_into``); at drain the caption is
-        rendered inline as ``[背景图N: <caption>]`` and a path legend lets the
-        agent ``vision_analyze`` a specific one for full pixels on demand.
+        Images are cached at receive time before QQ URLs expire, then described
+        in background tasks. A trigger waits briefly for its observation snapshot;
+        unfinished records stay buffered for a later trigger.
         """
-        tokens = await self._render_ordered(message)
-        line_body = "".join(chunk for chunk, _ in tokens).strip() or "(无文本/媒体)"
-        imgs: List[_ObsImg] = [_ObsImg(path=p) for _, p in tokens if p]
         speaker = f"{user_name} (QQ {user_id})" if user_id else user_name
         tstr = _fmt_time(ts)
-        line = f"{tstr} [{speaker}] {line_body}" if tstr else f"[{speaker}] {line_body}"
+        prefix = f"{tstr} [{speaker}]" if tstr else f"[{speaker}]"
         buf = self._observed.get(chat_id)
         if buf is None:
             buf = deque(maxlen=self.observe_max_messages)
             self._observed[chat_id] = buf
-        buf.append((line, imgs))
+        row = context_media.ObservedMessage(f"{prefix} [消息媒体处理中，内容尚不可用]")
+        buf.append(row)
+        try:
+            tokens = await self._render_ordered(message)
+            line_body = "".join(chunk for chunk, _ in tokens).strip() or "(无文本/媒体)"
+            row.line = f"{prefix} {line_body}"
+            row.images = [_ObsImg(path=p) for _, p in tokens if p]
+        except Exception:
+            row.line = f"{prefix} [消息媒体解析失败，内容不可用]"
+            raise
+        finally:
+            row.ready.set()
         # Kick off background captioning for any freshly cached images.
-        if self.observe_describe_images and imgs:
-            for img in imgs:
+        if self.observe_describe_images and row.images:
+            for img in row.images:
                 task = asyncio.create_task(self._describe_into(img))
                 self._describe_tasks.add(task)
                 task.add_done_callback(self._describe_tasks.discard)
         logger.debug(
             "[LLBot] observed unaddressed group msg in %s (buffer %d/%d, imgs %d)",
-            chat_id, len(buf), self.observe_max_messages, len(imgs),
+            chat_id, len(buf), self.observe_max_messages, len(row.images),
         )
 
     async def _describe_into(self, img: _ObsImg) -> None:
@@ -1023,104 +947,32 @@ class LLBotAdapter(BasePlatformAdapter):
                 img.caption = await self._describe_image_caption(img.path)
             except Exception as exc:  # never let a describe kill the task pool
                 logger.debug(
-                    "[LLBot] background describe failed for %s: %s", img.path, exc
+                    "[LLBot] background describe failed for %s: %s", img.path, exc, exc_info=True
                 )
                 img.caption = None
 
-    async def _describe_image_caption(self, path: str) -> Optional[str]:
-        """Describe a local image to a short Chinese caption via the aux vision LLM.
+    async def _drain_observed_context(self, chat_id: str, trigger_time: Any, items: list) -> str:
+        """Render the trigger's snapshot; retain slow media for the next turn.
 
-        ``async_call_llm(task="vision")`` auto-resolves to the main provider +
-        model (e.g. anthropic + kimi-code on the user's setup) — no separate
-        config needed. Returns ``None`` on any failure so callers degrade to a
-        path-only marker. All imports are lazy so a missing/unused vision
-        backend never breaks message ingestion.
-        """
-        try:
-            from tools.vision_tools import (
-                _EMBED_MAX_DIMENSION,
-                _EMBED_TARGET_BYTES,
-                _detect_image_mime_type,
-                _image_exceeds_dimension,
-                _image_to_base64_data_url,
-                _resize_image_for_vision,
-            )
-            from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
-        except Exception:
-            return None
-        p = Path(path)
-        if not p.is_file():
-            return None
-        mime = _detect_image_mime_type(p)
-        if not mime:
-            return None
-        try:
-            data_url = _image_to_base64_data_url(p, mime_type=mime)
-            if (
-                len(data_url) > _EMBED_TARGET_BYTES
-                or _image_exceeds_dimension(p, _EMBED_MAX_DIMENSION)
-            ):
-                data_url = _resize_image_for_vision(
-                    p, mime_type=mime,
-                    max_base64_bytes=_EMBED_TARGET_BYTES,
-                    max_dimension=_EMBED_MAX_DIMENSION,
-                )
-        except Exception:
-            return None
-        if not data_url:
-            return None
-        messages = [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": "用一句简短的中文描述这张图片的核心内容(≤30字，只描述看得见的内容)",
-                },
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ],
-        }]
-        try:
-            resp = await async_call_llm(
-                task="vision", messages=messages,
-                temperature=0.1, max_tokens=80, timeout=30,
-            )
-        except Exception:
-            return None
-        text = extract_content_or_reasoning(resp)
-        return (text or "").strip()[:60] or None
-
-    def _drain_observed_context(self, chat_id: str, trigger_time: Any = None) -> str:
-        """Pop the accumulated observed context for a chat into channel_context.
-
-        Renders each observed line's ``[[IMG]]`` placeholders as
-        ``[背景图N: <caption>]`` (caption set) or ``[背景图N]`` (not ready /
-        failed), then appends a path legend mapping N → cached file path so
-        the agent can ``vision_analyze(image_url=<path>)`` a specific
-        background image for full pixels. Observed images are NOT attached to
-        ``media_urls`` — only own + quoted images are.
-
-        The whole background block is fenced between ``【背景消息开始 …】`` and
-        ``【背景消息结束】`` so it can't blur into the trigger; ``[now:
-        <trigger-time>]`` (the trigger's send time) sits OUTSIDE the fence,
-        right before ``[New message]``, as the trigger's timestamp anchor.
-        ``[now:]`` is ALWAYS emitted when the trigger carries a timestamp,
-        even with no observed chatter (in which case it's the only thing
-        returned — no fence). The buffer is cleared on drain.
+        Completed records are consumed once. New arrivals remain in a separate
+        window. Images stay text captions + paths, inside the background fence;
+        the trigger's timestamp remains outside it.
         """
         tstr = _fmt_time(trigger_time)
         now_marker = f"[now: {tstr}]" if tstr else ""
-        buf = self._observed.get(chat_id)
-        if not buf:
-            # No observed chatter — still emit the "now" marker so the trigger
-            # has an explicit timestamp the agent can anchor on.
+        if not items:
             return now_marker
-        items = list(buf)  # [(line, imgs)]
-        buf.clear()
-        rendered_lines: List[str] = []
-        legend: List[Tuple[int, str]] = []
+        await context_media.wait_for_observed(items)
+        pending = [row for row in items if not row.ready.is_set()]
+        if pending:
+            self._observed[chat_id] = deque(
+                [*pending, *self._observed.get(chat_id, ())], maxlen=self.observe_max_messages,
+            )
+        rendered_lines: list[str] = []
+        legend: list[tuple[int, str]] = []
         n = 0
-        for line, imgs in items:
-            line, n, ents = _render_observe_image_refs(line, imgs, n)
+        for row in items:
+            line, n, ents = context_media.render_observe_images(row.line, row.images, n)
             rendered_lines.append(line)
             legend.extend(ents)
         # Fence the whole background block so it can't blur into the trigger.
@@ -1225,7 +1077,8 @@ class LLBotAdapter(BasePlatformAdapter):
         # observed chatter (images described to text + path legend, NOT
         # attached) and surface the [now:] marker, so a poke isn't
         # context-blind. Only the text differs; a poke carries no own media.
-        observed_context = self._drain_observed_context(chat_id, payload.get("time"))
+        observed_rows = list(self._observed.pop(chat_id, ()))
+        observed_context = await self._drain_observed_context(chat_id, payload.get("time"), observed_rows)
         source = self.build_source(
             chat_id=chat_id,
             chat_name=chat_name,
@@ -1255,7 +1108,7 @@ class LLBotAdapter(BasePlatformAdapter):
     async def _call_action(
         self,
         action: str,
-        params: Dict[str, Any],
+        params: dict[str, Any],
         timeout: float = DEFAULT_ACTION_TIMEOUT,
     ) -> dict:
         """Send an OneBot action and await its echo response.
@@ -1277,7 +1130,7 @@ class LLBotAdapter(BasePlatformAdapter):
     async def _send_segments(
         self,
         chat_id: str,
-        segments: List[dict],
+        segments: list[dict],
         reply_to: Optional[str] = None,
     ) -> SendResult:
         """Send an already-built segment array to a chat, honouring reply + chunking.
@@ -1295,16 +1148,17 @@ class LLBotAdapter(BasePlatformAdapter):
 
         action = "send_group_msg" if scene == "group" else "send_private_msg"
         param_key = "group_id" if scene == "group" else "user_id"
-        params: Dict[str, Any] = {param_key: numeric_id}
+        params: dict[str, Any] = {param_key: numeric_id}
 
         try:
             params["message"] = segments if not reply_to else (
                 [onebot.reply_segment(reply_to)] + list(segments)
             )
             resp = await self._call_action(action, params)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return SendResult(success=False, error="LLBot action timed out", retryable=True)
         except Exception as exc:
+            logger.debug("[LLBot] message send failed", exc_info=True)
             return SendResult(success=False, error=str(exc), retryable=True)
 
         if not onebot.response_ok(resp):
@@ -1349,7 +1203,7 @@ class LLBotAdapter(BasePlatformAdapter):
             {"text": (c.split("\n", 1)[0][:27] + "…") if len(c) > 27 else c}
             for c in chunks[:4]
         ]
-        params: Dict[str, Any] = {
+        params: dict[str, Any] = {
             "group_id": numeric_id,
             "messages": messages,
             "news": news,
@@ -1357,9 +1211,10 @@ class LLBotAdapter(BasePlatformAdapter):
 
         try:
             resp = await self._call_action("send_group_forward_msg", params)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return SendResult(success=False, error="LLBot forward action timed out")
         except Exception as exc:
+            logger.debug("[LLBot] forward send failed", exc_info=True)
             return SendResult(success=False, error=str(exc))
 
         if not onebot.response_ok(resp):
@@ -1381,7 +1236,7 @@ class LLBotAdapter(BasePlatformAdapter):
         chat_id: str,
         status_key: str,
         content: str,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Intercept operational status the gateway would otherwise post into
         the originating chat.
@@ -1419,7 +1274,7 @@ class LLBotAdapter(BasePlatformAdapter):
                 self.status_channel, f"[运维告警·{chat_id}] {text}", metadata=metadata
             )
         except Exception as exc:
-            logger.warning("[LLBot] status_channel send failed: %s", exc)
+            logger.warning("[LLBot] status_channel send failed: %s", exc, exc_info=True)
         return SendResult(success=True, message_id="", raw_response={"status": "routed"})
 
     async def send(
@@ -1427,7 +1282,7 @@ class LLBotAdapter(BasePlatformAdapter):
         chat_id: str,
         content: str,
         reply_to: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         # NO_REPLY sentinel: the agent chose not to reply (e.g. casual chatter
         # not worth a response). Drop silently — return success so the gateway
@@ -1455,7 +1310,7 @@ class LLBotAdapter(BasePlatformAdapter):
         chunks = self.truncate_message(formatted, MAX_MESSAGE_LENGTH, len_fn=self.message_len_fn)
         if not chunks:
             chunks = [""]
-        message_ids: List[str] = []
+        message_ids: list[str] = []
         last_error: Optional[str] = None
         for idx, chunk in enumerate(chunks):
             segments = onebot.build_send_segments(chunk)
@@ -1484,9 +1339,9 @@ class LLBotAdapter(BasePlatformAdapter):
         image_url: str,
         caption: Optional[str] = None,
         reply_to: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        segments: List[dict] = [onebot.image_segment(image_url)]
+        segments: list[dict] = [onebot.image_segment(image_url)]
         if caption:
             segments.append(onebot.text_segment(caption))
         return await self._send_segments(chat_id, segments, reply_to=reply_to)
@@ -1497,10 +1352,10 @@ class LLBotAdapter(BasePlatformAdapter):
         image_path: str,
         caption: Optional[str] = None,
         reply_to: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        segments: List[dict] = [onebot.image_segment(self._prepare_outbound_file(image_path))]
+        segments: list[dict] = [onebot.image_segment(await asyncio.to_thread(self._prepare_outbound_file, image_path))]
         if caption:
             segments.append(onebot.text_segment(caption))
         return await self._send_segments(chat_id, segments, reply_to=reply_to)
@@ -1511,10 +1366,17 @@ class LLBotAdapter(BasePlatformAdapter):
         audio_path: str,
         caption: Optional[str] = None,
         reply_to: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        segments: List[dict] = [onebot.record_segment(self._prepare_outbound_file(audio_path))]
+        segments: list[dict] = [onebot.record_segment(await asyncio.to_thread(self._prepare_outbound_file, audio_path))]
+        if caption:
+            segments.append(onebot.text_segment(caption))
+        return await self._send_segments(chat_id, segments, reply_to=reply_to)
+
+    async def send_video(self, chat_id, video_path, caption=None, reply_to=None, metadata=None):
+        ref = await asyncio.to_thread(self._prepare_outbound_file, video_path)
+        segments = [{"type": "video", "data": {"file": ref}}]
         if caption:
             segments.append(onebot.text_segment(caption))
         return await self._send_segments(chat_id, segments, reply_to=reply_to)
@@ -1526,15 +1388,15 @@ class LLBotAdapter(BasePlatformAdapter):
         caption: Optional[str] = None,
         file_name: Optional[str] = None,
         reply_to: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        segments: List[dict] = [onebot.file_segment(self._prepare_outbound_file(file_path), name=file_name)]
+        segments: list[dict] = [onebot.file_segment(await asyncio.to_thread(self._prepare_outbound_file, file_path), name=file_name)]
         if caption:
             segments.append(onebot.text_segment(caption))
         return await self._send_segments(chat_id, segments, reply_to=reply_to)
 
-    async def send_typing(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> None:
+    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
         """OneBot v11 has no standard typing indicator — no-op.
 
         LLBot 7.12.3+ exposes ``set_input_status``; wiring it is deferred until
@@ -1542,7 +1404,7 @@ class LLBotAdapter(BasePlatformAdapter):
         """
         return
 
-    async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         try:
             scene, numeric_id = onebot.parse_chat_id(chat_id)
         except ValueError:
@@ -1554,7 +1416,7 @@ class LLBotAdapter(BasePlatformAdapter):
                 if onebot.response_ok(resp):
                     name = resp.get("data", {}).get("group_name") or name
             except Exception:
-                pass
+                logger.debug("[LLBot] group info unavailable", exc_info=True)
             return {"name": name, "type": "group", "chat_id": chat_id}
         return {"name": chat_id, "type": "dm", "chat_id": chat_id}
 
@@ -1562,7 +1424,7 @@ class LLBotAdapter(BasePlatformAdapter):
 
     async def _resolve_quoted_message(
         self, message_id: str
-    ) -> Optional[Tuple[Any, str]]:
+    ) -> Optional[tuple[Any, str]]:
         """Fetch a reply-quoted message via ``get_msg``.
 
         OneBot's ``reply`` segment carries only the quoted message's id; this
@@ -1583,7 +1445,7 @@ class LLBotAdapter(BasePlatformAdapter):
         try:
             resp = await self._call_action("get_msg", {"message_id": mid}, timeout=12.0)
         except Exception as exc:
-            logger.debug("[LLBot] get_msg(%s) failed: %s", message_id, exc)
+            logger.debug("[LLBot] get_msg(%s) failed: %s", message_id, exc, exc_info=True)
             return None
         if not onebot.response_ok(resp):
             logger.debug(
@@ -1600,7 +1462,7 @@ class LLBotAdapter(BasePlatformAdapter):
         sender_display = f"{name} (QQ {uid})" if uid else name
         return data.get("message"), sender_display
 
-    async def _fetch_forward_messages(self, forward_id: Any) -> Optional[List[dict]]:
+    async def _fetch_forward_messages(self, forward_id: Any) -> Optional[list[dict]]:
         """Fetch a 合并转发's node list via ``get_forward_msg`` (short-TTL LRU cache).
 
         Returns the raw ``data.messages`` list, or ``None`` on any failure
@@ -1617,7 +1479,7 @@ class LLBotAdapter(BasePlatformAdapter):
         try:
             resp = await self._call_action("get_forward_msg", {"id": fid}, timeout=15.0)
         except Exception as exc:
-            logger.debug("[LLBot] get_forward_msg(%s) failed: %s", fid, exc)
+            logger.debug("[LLBot] get_forward_msg(%s) failed: %s", fid, exc, exc_info=True)
             _forward_cache_put(self._forward_cache, fid, None)
             return None
         if not onebot.response_ok(resp):
@@ -1641,10 +1503,10 @@ class LLBotAdapter(BasePlatformAdapter):
         self,
         content: Any,
         depth: int,
-        budget: "_ForwardBudget",
+        budget: _ForwardBudget,
         resolve_files: bool,
         group_id: Optional[int],
-    ) -> Tuple[Any, List[str]]:
+    ) -> tuple[Any, list[str]]:
         """Render one forward node's ``content`` to its JSON value.
 
         Returns ``(value, image_paths)`` where ``value`` is a ``str`` (flat
@@ -1655,63 +1517,45 @@ class LLBotAdapter(BasePlatformAdapter):
         renumber/attach them uniformly).
 
         text → inline str; image → resolved path → ``[[IMG]]`` inline + path in
-        the list (unresolved → ``[图]``); record/file → downloaded with a cached
-        path when ``resolve_files`` (own/quote), else name-only (background);
+        the list (unresolved → ``[图]``); file → cached path when ``resolve_files``
+        (own/quote), else name-only (background);
+        voice → configured STT for own/quote or opted-in background observation;
         at → ``@name(QQ N)``; nested forward → recursion (depth-bounded) or a
         ``max_depth`` stub. Unknown kinds omitted. Node text truncates at
         ``_FORWARD_MAX_NODE_CHARS``.
         """
-        parts: List[Any] = []          # str chunks and/or {"forward": ...} dicts
-        image_paths: List[str] = []
+        parts: list[Any] = []          # str chunks and/or {"forward": ...} dicts
+        image_paths: list[str] = []
+        text_budget = context_media.NodeTextBudget(_FORWARD_MAX_NODE_CHARS)
         for kind, sdata in onebot.iter_message_segments(content):
-            if kind == "text":
-                txt = str(sdata.get("text", ""))
-                if txt:
-                    parts.append(txt)
-            elif kind == "image":
-                path = await self._resolve_image(sdata)
-                if path:
-                    parts.append(_IMG_PLACEHOLDER)
-                    image_paths.append(path)
-                else:
-                    parts.append("[图]")
-            elif kind == "record":
-                if resolve_files:
-                    rpath = await self._resolve_record(sdata)
-                    parts.append(f"[语音: <音频已缓存> {rpath}]" if rpath else "[语音]")
-                else:
-                    parts.append("[语音]")
-            elif kind == "file":
-                fname = sdata.get("name") or sdata.get("file") or "文件"
-                if resolve_files:
-                    fpath = await self._resolve_file(sdata, group_id=group_id)
-                    parts.append(f"[文件:{fname} → {fpath}]" if fpath else f"[文件:{fname}]")
-                else:
-                    parts.append(f"[文件:{fname}]")
-            elif kind == "at":
-                qq = str(sdata.get("qq", "")).strip()
-                if qq.lower() == "all":
-                    parts.append("@全体成员")
-                elif qq:
-                    aname = sdata.get("name") or ""
-                    parts.append(f"@{aname}(QQ {qq})" if aname else f"@QQ {qq}")
-            elif kind == "forward":
-                nested = await self._render_forward_tree_from_id(
+            if kind == "forward":
+                nested, nested_images = await self._render_forward_tree_from_id(
                     sdata.get("id"), depth + 1, budget, resolve_files, group_id
                 )
                 parts.append({"forward": nested})
+                image_paths.extend(nested_images)
+            else:
+                token = await self._render_context_segment(
+                    kind, sdata, resolve_files=resolve_files, group_id=group_id, include_self=True,
+                )
+                if token is not None:
+                    text, path = token
+                    if kind == "text":
+                        text = text_budget.clip(text)
+                    if text:
+                        parts.append(text)
+                    if path:
+                        image_paths.append(path)
             # reply / face / mface / json / etc. → omitted
 
         # Collapse: all-str → one str; single dict → that dict; else a list.
         if all(isinstance(p, str) for p in parts):
             value: Any = "".join(parts)
-            if len(value) > _FORWARD_MAX_NODE_CHARS:
-                value = value[:_FORWARD_MAX_NODE_CHARS] + "…"
         elif len(parts) == 1:
             value = parts[0]
         else:
             # Merge adjacent str chunks so the JSON list is compact.
-            merged: List[Any] = []
+            merged: list[Any] = []
             for p in parts:
                 if isinstance(p, str) and merged and isinstance(merged[-1], str):
                     merged[-1] += p
@@ -1724,29 +1568,29 @@ class LLBotAdapter(BasePlatformAdapter):
         self,
         forward_id: Any,
         depth: int,
-        budget: "_ForwardBudget",
+        budget: _ForwardBudget,
         resolve_files: bool,
         group_id: Optional[int],
-    ) -> Dict[str, Any]:
+    ) -> tuple[dict[str, Any], list[str]]:
         """Fetch + render a nested forward into its ``{"forward": {...}}`` payload."""
         if depth > _FORWARD_MAX_DEPTH:
-            return {"count": 0, "truncated": True, "messages": [], "error": "max_depth"}
+            return {"count": 0, "truncated": True, "messages": [], "error": "max_depth"}, []
         msgs = await self._fetch_forward_messages(forward_id)
         if msgs is None:
-            return {"count": 0, "truncated": False, "messages": [], "error": "unavailable"}
-        nodes, _imgs, truncated = await self._render_forward_tree(
+            return {"count": 0, "truncated": False, "messages": [], "error": "unavailable"}, []
+        nodes, imgs, truncated = await self._render_forward_tree(
             msgs, depth, budget, resolve_files, group_id
         )
-        return {"count": len(nodes), "truncated": truncated, "messages": nodes}
+        return {"count": len(nodes), "truncated": truncated, "messages": nodes}, imgs
 
     async def _render_forward_tree(
         self,
-        messages: List[dict],
+        messages: list[dict],
         depth: int,
-        budget: "_ForwardBudget",
+        budget: _ForwardBudget,
         resolve_files: bool,
         group_id: Optional[int],
-    ) -> Tuple[List[dict], List[str], bool]:
+    ) -> tuple[list[dict], list[str], bool]:
         """Render one forward level's raw nodes to the JSON ``messages`` list.
 
         Returns ``(nodes, image_paths, truncated)``. Applies the per-level node
@@ -1754,8 +1598,8 @@ class LLBotAdapter(BasePlatformAdapter):
         budget (stops, marks truncated). Malformed nodes degrade to sender
         ``未知`` / empty content rather than raising.
         """
-        nodes: List[dict] = []
-        image_paths: List[str] = []
+        nodes: list[dict] = []
+        image_paths: list[str] = []
         truncated = False
         total = len(messages)
         for i, node in enumerate(messages):
@@ -1804,7 +1648,7 @@ class LLBotAdapter(BasePlatformAdapter):
         depth: int = 1,
         resolve_files: bool = False,
         group_id: Optional[int] = None,
-    ) -> Tuple[str, List[str]]:
+    ) -> tuple[str, list[str]]:
         """Render one forward segment to the fenced agent-facing JSON block.
 
         Returns ``(block_text, image_paths)``. ``block_text`` is the full
@@ -1818,7 +1662,7 @@ class LLBotAdapter(BasePlatformAdapter):
         if msgs is None:
             return "【合并转发消息 · 无法加载（已过期或被删除）】", []
         budget = _ForwardBudget()
-        nodes, image_paths, truncated = await self._render_forward_tree(
+        nodes, image_paths, _truncated = await self._render_forward_tree(
             msgs, depth, budget, resolve_files, group_id
         )
         body = json.dumps(nodes, ensure_ascii=False, indent=1)
@@ -1828,7 +1672,7 @@ class LLBotAdapter(BasePlatformAdapter):
 
     async def _render_ordered(
         self, message: Any, *, resolve_files: bool = False, group_id: Optional[int] = None
-    ) -> List[Tuple[str, Optional[str]]]:
+    ) -> list[tuple[str, Optional[str]]]:
         """Render a message's segments in original order, resolving images.
 
         Returns ordered ``(text_chunk, image_path_or_None)`` tokens: non-image
@@ -1836,7 +1680,7 @@ class LLBotAdapter(BasePlatformAdapter):
         ``(_IMG_PLACEHOLDER, path)`` — a bare placeholder, NOT a per-message
         number, so the caller can renumber it into the right namespace:
         ``_renumber_placeholders`` → ``[输入图片N]`` for quoted images
-        (native-attached), ``_render_observe_image_refs`` → ``[背景图N: …]``
+        (native-attached), ``context_media.render_observe_images`` → ``[背景图N: …]``
         for observed images (text-described). An unresolved image yields
         ``("[图]", None)``.
 
@@ -1856,62 +1700,26 @@ class LLBotAdapter(BasePlatformAdapter):
         stays faithful.
 
         A ``forward`` (合并转发) segment expands via ``_render_forward_block``
-        into a fenced JSON tree (nested forwards included, depth/size-bounded);
-        the block token is followed by one ``(_IMG_PLACEHOLDER, path)`` token
-        per image inside it, so global placeholder order == path order and the
-        caller's renumber/attach/legend works unchanged. Fetch failure yields a
+        into a fenced JSON tree (nested forwards included, depth/size-bounded).
+        Existing inline image placeholders are paired with their paths without
+        adding another marker, preserving renumber/attach/legend order. Fetch failure yields a
         single-line placeholder, never an exception.
         """
-        tokens: List[Tuple[str, Optional[str]]] = []
+        tokens: list[tuple[str, Optional[str]]] = []
         for kind, sdata in onebot.iter_message_segments(message):
-            if kind == "text":
-                tokens.append((str(sdata.get("text", "")), None))
-            elif kind == "image":
-                path = await self._resolve_image(sdata)
-                if path:
-                    tokens.append((_IMG_PLACEHOLDER, path))
-                else:
-                    tokens.append(("[图]", None))
-            elif kind == "record":
-                if resolve_files:
-                    rpath = await self._resolve_record(sdata)
-                    if rpath:
-                        tokens.append((f"[语音: <音频已缓存，可用 read_file 读取> {rpath}]", None))
-                    else:
-                        tokens.append(("[语音]", None))
-                else:
-                    tokens.append(("[语音]", None))
-            elif kind == "file":
-                fname = sdata.get("name") or sdata.get("file") or "文件"
-                if resolve_files:
-                    fpath = await self._resolve_file(sdata, group_id=group_id)
-                    if fpath:
-                        tokens.append((f"[文件:{fname} → {fpath}]", None))
-                    else:
-                        tokens.append((f"[文件:{fname}]", None))
-                else:
-                    tokens.append((f"[文件:{fname}]", None))
-            elif kind == "at":
-                qq = str(sdata.get("qq", "")).strip()
-                if qq.lower() == "all":
-                    tokens.append(("@全体成员", None))
-                elif qq and qq != (self._self_id or ""):
-                    aname = sdata.get("name") or ""
-                    marker = f"@{aname}(QQ {qq})" if aname else f"@QQ {qq}"
-                    tokens.append((marker, None))
-            elif kind == "forward":
+            if kind == "forward":
                 # Expand the card to a fenced JSON tree (nested forwards
-                # included). The block token comes FIRST, then one image token
-                # per image inside it — so the block's [[IMG]] placeholders
-                # precede any later segment's, keeping the global placeholder
-                # order == path order that every caller's renumber/attach/legend
-                # relies on. resolve_files/group_id pass straight through.
+                # included), pairing each inline image marker with its path.
                 block, fimgs = await self._render_forward_block(
                     sdata.get("id"), resolve_files=resolve_files, group_id=group_id
                 )
-                tokens.append((block, None))
-                for fp in fimgs:
-                    tokens.append((_IMG_PLACEHOLDER, fp))
+                tokens.extend(context_media.forward_tokens(block, fimgs))
+            else:
+                token = await self._render_context_segment(
+                    kind, sdata, resolve_files=resolve_files, group_id=group_id, include_self=False,
+                )
+                if token is not None:
+                    tokens.append(token)
             # reply / face / mface / json / etc. → omitted
         return tokens
 
@@ -1923,191 +1731,6 @@ class LLBotAdapter(BasePlatformAdapter):
 
     # ── Docker / shared-volume media path translation ─────────────────────
 
-    def _shared_media_enabled(self) -> bool:
-        return bool(self.shared_media_host_dir and self.shared_media_container_dir)
-
-    def _to_host_path(self, path: Optional[str]) -> Optional[str]:
-        """Map an llbot-side (container) path back to the host path Hermes reads.
-
-        Paths outside the shared mount are returned unchanged (same-host case).
-        """
-        if not path or not self._shared_media_enabled():
-            return path
-        p = str(path)
-        container = self.shared_media_container_dir.rstrip("/")
-        if p == container or p.startswith(container + "/"):
-            rel = p[len(container):].lstrip("/")
-            base = self.shared_media_host_dir
-            return os.path.join(base, rel) if rel else base
-        return p
-
-    def _prepare_outbound_file(self, host_path: str) -> str:
-        """OneBot ``file://`` ref llbot can read (container-aware)."""
-        return _outbound_file_ref(
-            host_path, self.shared_media_host_dir, self.shared_media_container_dir
-        )
-
-    async def _resolve_file(self, segment_data: dict, group_id: Optional[int] = None) -> Optional[str]:
-        """Resolve an inbound file segment to a cached local path."""
-        ref = onebot.best_file_ref(segment_data)
-        # 0. GROUP file: a QQ group-file segment is elementType 3, which
-        #    LLOneBot's ``get_file`` rejects ("不支持的文件类型: 3"). Use the
-        #    group-file-specific ``get_group_file_url`` to get a real download
-        #    URL from its ``file_id``, then download. Fall through to the
-        #    generic path on any failure (or for DM files, which get_file handles).
-        if group_id is not None:
-            file_id = str(segment_data.get("file_id") or "").strip()
-            if file_id:
-                try:
-                    resp = await self._call_action(
-                        "get_group_file_url",
-                        {"group_id": group_id, "file_id": file_id},
-                        timeout=20.0,
-                    )
-                    if onebot.response_ok(resp):
-                        url = (resp.get("data") or {}).get("url")
-                        if url:
-                            data = await self._download_bytes(url)
-                            return cache_document_from_bytes(
-                                data, segment_data.get("name") or segment_data.get("file") or "file"
-                            )
-                except Exception as exc:
-                    logger.debug("[LLBot] get_group_file_url failed: %s", exc)
-        # 1. Direct http(s) URL — download directly.
-        if ref and ref.startswith(("http://", "https://")):
-            try:
-                data = await self._download_bytes(ref)
-                return cache_document_from_bytes(data, segment_data.get("name") or segment_data.get("file") or "file")
-            except Exception as exc:
-                logger.debug("[LLBot] direct file download failed: %s", exc)
-        # 2. base64 payload inline.
-        b64 = segment_data.get("base64")
-        if b64:
-            try:
-                return cache_document_from_bytes(
-                    base64.b64decode(b64),
-                    segment_data.get("name") or segment_data.get("file") or "file",
-                )
-            except Exception:
-                pass
-        # 3. get_file action (LLBot returns url/path, base64 only if its config flag is on).
-        if ref:
-            try:
-                resp = await self._call_action("get_file", {"file": ref, "download": True}, timeout=20.0)
-                if onebot.response_ok(resp):
-                    data = resp.get("data") or {}
-                    url = data.get("url")
-                    if url:
-                        fetched = await self._download_bytes(url)
-                        return cache_document_from_bytes(fetched, data.get("file_name") or "file")
-                    b64 = data.get("base64")
-                    if b64:
-                        return cache_document_from_bytes(
-                            base64.b64decode(b64), data.get("file_name") or "file"
-                        )
-                    # Container-local path with no url/base64: map back to host.
-                    file_path = data.get("file")
-                    if file_path:
-                        host_file = self._to_host_path(file_path)
-                        if host_file and os.path.isfile(host_file):
-                            try:
-                                return cache_document_from_bytes(
-                                    Path(host_file).read_bytes(),
-                                    data.get("file_name") or Path(host_file).name,
-                                )
-                            except Exception as exc:
-                                logger.debug("[LLBot] host-path file read failed: %s", exc)
-            except Exception as exc:
-                logger.debug("[LLBot] get_file failed: %s", exc)
-        return None
-
-    async def _resolve_media(self, segment_data: dict, kind: str) -> Optional[str]:
-        """Resolve an image/record segment to a cached local path.
-
-        Tries, in order: direct URL → inline base64 → get_image/get_record action.
-        ``kind`` is ``"image"`` or ``"record"``.
-        """
-        ref = onebot.best_file_ref(segment_data)
-        ext = ".jpg" if kind == "image" else ".ogg"
-
-        # 1. Direct URL.
-        if ref and ref.startswith(("http://", "https://")):
-            try:
-                if kind == "image":
-                    return await cache_image_from_url(ref, ext=self._ext_from_url(ref, ext))
-                return await cache_audio_from_url(ref, ext=self._ext_from_url(ref, ext))
-            except Exception as exc:
-                logger.debug("[LLBot] direct %s download failed: %s", kind, exc)
-
-        # 2. Inline base64.
-        b64 = segment_data.get("base64")
-        if b64:
-            try:
-                raw = base64.b64decode(b64)
-                if kind == "image":
-                    return cache_image_from_bytes(raw, ext=self._ext_from_url(ref, ext))
-                return cache_audio_from_bytes(raw, ext=self._ext_from_url(ref, ext))
-            except Exception:
-                pass
-
-        # 3. get_image / get_record action to resolve a bare filename/hash.
-        if ref and not ref.startswith(("file://", "http://", "https://", "base64://")):
-            action = "get_image" if kind == "image" else "get_record"
-            try:
-                params: Dict[str, Any] = {"file": ref}
-                if kind == "record":
-                    params["out_format"] = "mp3"
-                resp = await self._call_action(action, params, timeout=20.0)
-                if onebot.response_ok(resp):
-                    data = resp.get("data") or {}
-                    url = data.get("url")
-                    if url:
-                        if kind == "image":
-                            return await cache_image_from_url(url, ext=self._ext_from_url(url, ext))
-                        return await cache_audio_from_url(url, ext=self._ext_from_url(url, ".mp3"))
-                    b64 = data.get("base64")
-                    if b64:
-                        raw = base64.b64decode(b64)
-                        if kind == "image":
-                            return cache_image_from_bytes(raw, ext=ext)
-                        return cache_audio_from_bytes(raw, ext=ext)
-                    # Container-local path with no url/base64: map back to host.
-                    file_path = data.get("file")
-                    if file_path:
-                        host_file = self._to_host_path(file_path)
-                        if host_file and os.path.isfile(host_file):
-                            try:
-                                raw = Path(host_file).read_bytes()
-                                resolved_ext = self._ext_from_url(file_path, ext)
-                                if kind == "image":
-                                    return cache_image_from_bytes(raw, ext=resolved_ext)
-                                return cache_audio_from_bytes(raw, ext=resolved_ext)
-                            except Exception as exc:
-                                logger.debug("[LLBot] host-path %s read failed: %s", kind, exc)
-            except Exception as exc:
-                logger.debug("[LLBot] %s failed: %s", action, exc)
-        return None
-
-    @staticmethod
-    def _ext_from_url(ref: Optional[str], default: str) -> str:
-        if not ref:
-            return default
-        lower = ref.lower().split("?", 1)[0]
-        for ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp3", ".wav", ".m4a", ".ogg", ".amr"):
-            if lower.endswith(ext):
-                return ext
-        return default
-
-    async def _download_bytes(self, url: str) -> bytes:
-        """Download arbitrary bytes from an http(s) URL with SSRF protection."""
-        from tools.url_safety import is_safe_url
-        if not is_safe_url(url):
-            raise ValueError(f"Blocked unsafe URL (SSRF protection)")
-        import httpx
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            resp = await client.get(url, headers={"User-Agent": "HermesAgent/1.0"})
-            resp.raise_for_status()
-            return resp.content
 
 
 # ---------------------------------------------------------------------------
@@ -2266,96 +1889,6 @@ def interactive_setup() -> None:
     print_info("Restart the gateway for changes to take effect: hermes gateway restart")
 
 
-async def _standalone_send(
-    pconfig,
-    chat_id: str,
-    message: str,
-    *,
-    thread_id: Optional[str] = None,
-    media_files: Optional[List[str]] = None,
-    force_document: bool = False,
-) -> Dict[str, Any]:
-    """Out-of-process delivery (cron running separately from the gateway).
-
-    Opens a one-shot WebSocket to LLBot, sends a single ``send_*_msg`` action,
-    awaits its echo response, and closes.  No adapter state is shared with the
-    gateway process.
-    """
-    if not _AIOHTTP_AVAILABLE:
-        return {"error": "LLBot standalone send requires aiohttp"}
-
-    extra = getattr(pconfig, "extra", {}) or {}
-    ws_url = os.getenv("LLBOT_WS_URL") or extra.get("ws_url", "")
-    if not ws_url:
-        return {"error": "LLBOT_WS_URL is not configured"}
-    token = os.getenv("LLBOT_ACCESS_TOKEN") or extra.get("access_token", "")
-
-    try:
-        scene, numeric_id = onebot.parse_chat_id(chat_id)
-    except ValueError as exc:
-        return {"error": str(exc)}
-
-    action = "send_group_msg" if scene == "group" else "send_private_msg"
-    param_key = "group_id" if scene == "group" else "user_id"
-
-    segments: List[dict] = []
-    if message:
-        segments.append(onebot.text_segment(message))
-    host_dir = os.getenv("LLBOT_SHARED_MEDIA_HOST_DIR") or extra.get("shared_media_host_dir", "")
-    container_dir = os.getenv("LLBOT_SHARED_MEDIA_CONTAINER_DIR") or extra.get("shared_media_container_dir", "")
-    for path in media_files or []:
-        ref = _outbound_file_ref(str(path), host_dir, container_dir)
-        if force_document:
-            segments.append(onebot.file_segment(ref))
-        else:
-            segments.append(onebot.image_segment(ref))
-    if not segments:
-        segments.append(onebot.text_segment(""))
-
-    echo = uuid.uuid4().hex
-    headers = {"User-Agent": "HermesAgent/1.0 (LLBot standalone)"}
-    headers.update(onebot.auth_headers(token))
-
-    try:
-        async with aiohttp.ClientSession(trust_env=True) as session:
-            ws = await session.ws_connect(
-                ws_url, headers=headers, timeout=CONNECT_TIMEOUT_SECONDS,
-                heartbeat=WS_HEARTBEAT_SECONDS,
-            )
-            try:
-                await ws.send_str(
-                    onebot.build_action(action, {param_key: numeric_id, "message": segments}, echo)
-                )
-                deadline = time.monotonic() + DEFAULT_ACTION_TIMEOUT
-                response: Optional[dict] = None
-                while time.monotonic() < deadline:
-                    msg = await ws.receive(timeout=max(1.0, deadline - time.monotonic()))
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        try:
-                            payload = msg.json()
-                        except Exception:
-                            continue
-                        if payload.get("echo") == echo:
-                            response = payload
-                            break
-                    elif msg.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR}:
-                        return {"error": "LLBot standalone send: WebSocket closed before response"}
-                if response is None:
-                    return {"error": "LLBot standalone send: timed out waiting for response"}
-                if not onebot.response_ok(response):
-                    wording = response.get("wording") or response.get("message") or "send failed"
-                    return {"error": f"LLBot standalone send rejected: {wording}"}
-                mid = response.get("data", {}).get("message_id")
-                return {"success": True, "message_id": str(mid) if mid is not None else ""}
-            finally:
-                await ws.close()
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.debug("[LLBot] standalone send failed", exc_info=True)
-        return {"error": f"LLBot standalone send failed: {exc}"}
-
-
 def register(ctx):
     """Plugin entry point — called by the Hermes plugin system."""
     ctx.register_platform(
@@ -2374,7 +1907,9 @@ def register(ctx):
         # Cron delivery: deliver=llbot routes here without editing cron/scheduler.py.
         cron_deliver_env_var="LLBOT_HOME_CHANNEL",
         # Out-of-process cron delivery via a one-shot WebSocket.
-        standalone_sender_fn=_standalone_send,
+        standalone_sender_fn=outbound.send,
+        target_ref_syntax_fn=lambda ref: (ref.strip(), None)
+        if re.fullmatch(r"\s*(?:group|private):[0-9]+\s*", ref) else None,
         # Auth env vars consumed by the gateway's _is_user_authorized().
         allowed_users_env="LLBOT_ALLOWED_USERS",
         allow_all_env="LLBOT_ALLOW_ALL_USERS",
@@ -2398,10 +1933,9 @@ def register(ctx):
             "background images described as text (NOT shown as pixels); to "
             "view one in detail, call vision_analyze with image_url set to its "
             "path from the path legend at the end of the background block. "
-            "If the user reply-quotes a message containing a file or voice, "
-            "its marker shows a cached local path (`[文件:name → <path>]` / "
-            "`[语音: <音频已缓存…> <path>]`) — read that path with read_file "
-            "to get its content. "
+            "Quoted/forwarded files show a cached path (`[文件:name → <path>]`) "
+            "that you can read with read_file. Voice content is labeled "
+            "`[voice transcript]`; an unavailable transcript is marked explicitly. "
             "When poked you receive \"[戳一戳] … 戳了戳你\". Reply in plain "
             "text — it goes straight to this chat. To send an image/voice/file "
             "attachment, include MEDIA:<local_path> in your reply text and the "

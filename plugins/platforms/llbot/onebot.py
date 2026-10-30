@@ -44,7 +44,7 @@ def encode_chat_id(message_type: str, raw_id: Any) -> str:
     return f"private:{raw_id}"
 
 
-def parse_chat_id(chat_id: str) -> Tuple[str, int]:
+def parse_chat_id(chat_id: str) -> tuple[str, int]:
     """Split a Hermes chat_id into ``(scene, numeric_id)``.
 
     ``scene`` is ``"group"`` or ``"private"``; ``numeric_id`` is the int OneBot
@@ -107,21 +107,21 @@ def image_segment(file_ref: str, **extra: Any) -> dict:
     ``file_ref`` is one of the OneBot file reference forms:
     ``file://<path>``, ``http(s)://<url>``, or ``base64://<data>``.
     """
-    data: Dict[str, Any] = {"file": file_ref}
+    data: dict[str, Any] = {"file": file_ref}
     data.update({k: v for k, v in extra.items() if v is not None})
     return {"type": "image", "data": data}
 
 
 def record_segment(file_ref: str, **extra: Any) -> dict:
     """OneBot ``record`` (voice) segment.  Same ``file_ref`` forms as image."""
-    data: Dict[str, Any] = {"file": file_ref}
+    data: dict[str, Any] = {"file": file_ref}
     data.update({k: v for k, v in extra.items() if v is not None})
     return {"type": "record", "data": data}
 
 
 def file_segment(file_ref: str, name: Optional[str] = None, **extra: Any) -> dict:
     """OneBot ``file`` segment."""
-    data: Dict[str, Any] = {"file": file_ref}
+    data: dict[str, Any] = {"file": file_ref}
     if name:
         data["name"] = name
     data.update({k: v for k, v in extra.items() if v is not None})
@@ -140,7 +140,7 @@ def file_segment(file_ref: str, name: Optional[str] = None, **extra: Any) -> dic
 _CQ_AT_RE = re.compile(r"\[CQ:at\s*,\s*qq\s*=\s*([0-9]+|all)\s*\]", re.IGNORECASE)
 
 
-def parse_cq_outbound(text: str) -> List[dict]:
+def parse_cq_outbound(text: str) -> list[dict]:
     """Split outbound text into ``text``/``at`` segments on ``[CQ:at,qq=…]``.
 
     A group @ in QQ only fires on a structured ``at`` segment — the literal
@@ -151,7 +151,7 @@ def parse_cq_outbound(text: str) -> List[dict]:
     remains, a single empty ``text`` segment is returned.
     """
     text = str(text or "")
-    segments: List[dict] = []
+    segments: list[dict] = []
     cursor = 0
     for match in _CQ_AT_RE.finditer(text):
         if match.start() > cursor:
@@ -168,7 +168,7 @@ def parse_cq_outbound(text: str) -> List[dict]:
     return segments
 
 
-def build_send_segments(text: str, reply_to: Optional[str] = None) -> List[dict]:
+def build_send_segments(text: str, reply_to: Optional[str] = None) -> list[dict]:
     """Build the OneBot ``message`` array for an outbound text send.
 
     A ``reply`` segment (when ``reply_to`` is set) is placed FIRST per the
@@ -177,7 +177,7 @@ def build_send_segments(text: str, reply_to: Optional[str] = None) -> List[dict]
     become real ``at`` segments (a real QQ @). Empty text after a reply still
     produces a valid one-element reply-only message.
     """
-    segments: List[dict] = []
+    segments: list[dict] = []
     if reply_to:
         segments.append(reply_segment(reply_to))
     if text:
@@ -218,7 +218,7 @@ def _last_sentence_end(region: str) -> int:
     return 0
 
 
-def split_text_by_sentences(text: str, limit: int = 800) -> List[str]:
+def split_text_by_sentences(text: str, limit: int = 800) -> list[str]:
     """Split ``text`` into chunks of at most ``limit`` chars.
 
     The split greedily lands on the **last** sentence-ending period that still
@@ -230,13 +230,12 @@ def split_text_by_sentences(text: str, limit: int = 800) -> List[str]:
     stripped; the trailing remainder (when non-empty) is the final chunk.
     Returns ``[text]`` unchanged when it already fits.
     """
-    if limit < 1:
-        limit = 1
+    limit = max(limit, 1)
     text = "" if text is None else text
     if len(text) <= limit:
         return [text]
 
-    chunks: List[str] = []
+    chunks: list[str] = []
     remaining = text
     while len(remaining) > limit:
         region = remaining[:limit]
@@ -266,7 +265,7 @@ def forward_node(content, *, uin: Any = "", name: str = "Hermes") -> dict:
     the (fake) sender identity shown on the node — pass the bot's own ``self_id``
     and a display label.
     """
-    data: Dict[str, Any] = {"name": name, "content": content}
+    data: dict[str, Any] = {"name": name, "content": content}
     if uin:
         data["uin"] = uin
     return {"type": "node", "data": data}
@@ -276,7 +275,7 @@ def forward_node(content, *, uin: Any = "", name: str = "Hermes") -> dict:
 # Action / envelope helpers
 # ---------------------------------------------------------------------------
 
-def build_action(action: str, params: Dict[str, Any], echo: str) -> str:
+def build_action(action: str, params: dict[str, Any], echo: str) -> str:
     """Serialise an OneBot action call to a JSON string for ``ws.send_str``.
 
     Returns a string (not a dict) so the adapter can hand it straight to
@@ -290,7 +289,7 @@ def build_action(action: str, params: Dict[str, Any], echo: str) -> str:
     )
 
 
-def auth_headers(access_token: Optional[str]) -> Dict[str, str]:
+def auth_headers(access_token: Optional[str]) -> dict[str, str]:
     """OneBot v11 access-token auth headers (empty when no token is configured)."""
     if not access_token:
         return {}
@@ -346,9 +345,9 @@ class ParsedMessage:
     reply_to_message_id: Optional[str] = None
     mentioned_self: bool = False
     mentioned_all: bool = False
-    images: List[dict] = field(default_factory=list)
-    records: List[dict] = field(default_factory=list)
-    files: List[dict] = field(default_factory=list)
+    images: list[dict] = field(default_factory=list)
+    records: list[dict] = field(default_factory=list)
+    files: list[dict] = field(default_factory=list)
 
 
 # Matches a CQ-code: [CQ:type,k=v,k2=v2,...] (type and keys are non-greedy,
@@ -356,9 +355,9 @@ class ParsedMessage:
 _CQ_RE = re.compile(r"\[CQ:([a-zA-Z_]+)((?:,[^,\]]*)*?)\]")
 
 
-def _split_cq_params(params_str: str) -> Dict[str, str]:
+def _split_cq_params(params_str: str) -> dict[str, str]:
     """Parse the ``,k=v,k2=v2`` tail of a CQ code into a dict."""
-    out: Dict[str, str] = {}
+    out: dict[str, str] = {}
     for chunk in params_str.split(","):
         chunk = chunk.strip()
         if not chunk or "=" not in chunk:
@@ -384,7 +383,7 @@ def _parse_cq_string(message: str, self_id: Any) -> ParsedMessage:
     result = ParsedMessage()
     self_id_str = str(self_id) if self_id is not None else ""
     cursor = 0
-    text_parts: List[str] = []
+    text_parts: list[str] = []
 
     for match in _CQ_RE.finditer(message):
         # Capture the literal text before this CQ code.
@@ -407,11 +406,15 @@ def _parse_cq_string(message: str, self_id: Any) -> ParsedMessage:
 def _fold_segment(
     result: ParsedMessage,
     seg_type: str,
-    data: Dict[str, Any],
+    data: dict[str, Any],
     self_id_str: str,
-    text_parts: List[str],
+    text_parts: list[str],
 ) -> None:
     """Fold a single parsed segment (array or CQ-string form) into ``result``."""
+    collection = {"image": result.images, "record": result.records, "file": result.files}.get(seg_type)
+    if collection is not None:
+        collection.append(data)
+        return
     if seg_type == "text":
         text_parts.append(str(data.get("text", "")))
     elif seg_type == "at":
@@ -432,12 +435,6 @@ def _fold_segment(
         rid = data.get("id")
         if rid:
             result.reply_to_message_id = str(rid)
-    elif seg_type == "image":
-        result.images.append(data)
-    elif seg_type == "record":
-        result.records.append(data)
-    elif seg_type == "file":
-        result.files.append(data)
     # face/mface/json/markdown/forward/etc. — out of scope for v1; ignored.
 
 
@@ -457,7 +454,7 @@ def parse_message(message: Any, self_id: Any) -> ParsedMessage:
     if not isinstance(message, list):
         return result
 
-    text_parts: List[str] = []
+    text_parts: list[str] = []
     for segment in message:
         if not isinstance(segment, dict):
             continue
@@ -471,9 +468,9 @@ def parse_message(message: Any, self_id: Any) -> ParsedMessage:
     return result
 
 
-def _iter_cq_string(message: str) -> List[Tuple[str, Dict[str, Any]]]:
+def _iter_cq_string(message: str) -> list[tuple[str, dict[str, Any]]]:
     """Parse a CQ-code string into ordered ``[(type, data), ...]`` segments."""
-    out: List[Tuple[str, Dict[str, Any]]] = []
+    out: list[tuple[str, dict[str, Any]]] = []
     cursor = 0
     for match in _CQ_RE.finditer(message):
         if match.start() > cursor:
@@ -485,7 +482,7 @@ def _iter_cq_string(message: str) -> List[Tuple[str, Dict[str, Any]]]:
     return out
 
 
-def iter_message_segments(message: Any) -> List[Tuple[str, Dict[str, Any]]]:
+def iter_message_segments(message: Any) -> list[tuple[str, dict[str, Any]]]:
     """Return a message's segments as an ordered ``[(type, data), ...]`` list.
 
     Unlike :func:`parse_message` — which buckets text/images/records/files into
@@ -500,7 +497,7 @@ def iter_message_segments(message: Any) -> List[Tuple[str, Dict[str, Any]]]:
         return _iter_cq_string(message)
     if not isinstance(message, list):
         return []
-    out: List[Tuple[str, Dict[str, Any]]] = []
+    out: list[tuple[str, dict[str, Any]]] = []
     for seg in message:
         if not isinstance(seg, dict):
             continue
