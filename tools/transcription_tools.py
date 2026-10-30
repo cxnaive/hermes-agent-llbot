@@ -591,12 +591,26 @@ def transcribe_audio(
 def transcribe_audio_local_fallback(file_path: str, model: Optional[str] = None) -> dict[str, Any]:
     """Try an already-installed local STT backend without changing config: passive inbound-media
     recovery after the configured provider failed — never lazy-installs or falls through to cloud."""
-    error = _validate_audio_file(file_path, enforce_size_limit=False)
+    # The SILK decoder can lazy-install pilk; fallback remains passive. AMR decoding
+    # needs only ffmpeg and also repairs older cached voice notes mislabeled .ogg.
+    silk = Path(file_path).suffix.lower() == ".silk"
+    error = (_validate_audio_file(file_path, enforce_size_limit=False) if silk else
+             _validate_audio_source_file(file_path, enforce_size_limit=False))
     if error:
         return error
-    local_model = model or (_load_stt_config().get("local") or {}).get("model", DEFAULT_LOCAL_MODEL)
-    if _HAS_FASTER_WHISPER:
-        return _transcribe_local(file_path, _normalize_local_model(local_model))
-    if _has_local_command():
-        return _transcribe_local_command(file_path, _normalize_local_model(local_model))
-    return _error_result("No installed local STT backend is available.", provider="local")
+    prepared_path, cleanup_dir, prep_error = _prepare_audio_for_transcription(file_path)
+    if prep_error or prepared_path is None:
+        return prep_error or _error_result("Audio preprocessing did not produce a file for transcription.")
+    try:
+        error = _validate_audio_file(prepared_path, enforce_size_limit=False)
+        if error:
+            return error
+        local_model = model or (_load_stt_config().get("local") or {}).get("model", DEFAULT_LOCAL_MODEL)
+        if _HAS_FASTER_WHISPER:
+            return _transcribe_local(prepared_path, _normalize_local_model(local_model))
+        if _has_local_command():
+            return _transcribe_local_command(prepared_path, _normalize_local_model(local_model))
+        return _error_result("No installed local STT backend is available.", provider="local")
+    finally:
+        if cleanup_dir:
+            shutil.rmtree(cleanup_dir, ignore_errors=True)

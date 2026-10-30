@@ -114,9 +114,31 @@ def _validate_audio_file(file_path: str, *, enforce_size_limit: bool = True) -> 
 
 
 def _prepare_audio_for_transcription(file_path: str) -> tuple[Optional[str], Optional[str], Optional[dict[str, Any]]]:
-    """Convert a decoder-safe .silk source to a temporary supported WAV file."""
+    """Convert SILK or AMR voice notes to temporary WAV before provider validation."""
     from tools.transcription_tools import _HAS_PILK, _safe_find_spec
     audio_path = Path(file_path)
+    # OneBot commonly labels AMR voice notes .ogg; inspect the actual bytes so
+    # old cached clips and newly sniffed .amr/.awb clips take the same path.
+    try:
+        with audio_path.open("rb") as stream:
+            header = stream.read(9)
+    except OSError as exc:
+        return None, None, _error_result(f"Failed to read audio header: {exc}")
+    from tools.audio_container import sniff_container
+    if sniff_container(header) in {"amr", "awb"}:
+        ffmpeg = _find_ffmpeg_binary()
+        if not ffmpeg:
+            return None, None, _error_result("AMR voice transcription requires ffmpeg to decode the audio.")
+        temp_dir = tempfile.mkdtemp(prefix="hermes-amr-")
+        converted_path = os.path.join(temp_dir, f"{audio_path.stem or 'audio'}.wav")
+        try:
+            _run_quiet([ffmpeg, "-y", "-i", file_path, "-vn", "-ac", "1", "-ar", "16000", converted_path],
+                       timeout=120)
+            return converted_path, temp_dir, None
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            logger.warning("AMR voice decoding failed for %s: %s", file_path, exc)
+            return None, None, _error_result(f"Failed to decode AMR voice note: {exc}")
     if audio_path.suffix.lower() != ".silk":
         return file_path, None, None
     if not _HAS_PILK:

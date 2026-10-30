@@ -812,7 +812,7 @@ class LLBotAdapter(context_media.ContextSegmentRendererMixin, media_io.MediaReso
             path = await self._resolve_record(rec)
             if path:
                 media_urls.append(path)
-                media_types.append("audio/ogg")
+                media_types.append(media_io.voice_mime_type(path))
         # Group id for group-file downloads (get_group_file_url needs it; the
         # generic get_file rejects group files). None for DMs.
         for fdata in parsed.files:

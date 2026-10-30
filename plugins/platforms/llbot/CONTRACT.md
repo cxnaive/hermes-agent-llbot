@@ -96,6 +96,8 @@
   `OutboundSender.send` 发送，正确解析 `(path, is_voice)` 描述符；媒体成功才返回 `media_delivered`。
 - **目标语法**：插件声明 `group:<id>` / `private:<id>`，可直接用于 `hermes send` 和 cron，数字须为有效 QQ ID。
 - **异步 I/O**：文件缓存、共享卷复制、图片编码均在线程中执行；媒体解析失败保留降级提示并记录异常栈。
+- **QQ 语音格式**：LLBot 可能把 AMR/AMR-WB 语音标成 Ogg。音频缓存按文件头识别真实格式，
+  触发消息携带对应 MIME；STT 在上传前把 AMR 转为临时 WAV，旧的误标 `.ogg` 缓存也能识别。
 - **运维状态改道**：adapter 实现 `send_or_update_status`——gateway 的状态类消息（`⚠` 压缩失败等 warn/info/progress）
   被改道到 `status_channel`（`private:<qq>` 或 `group:<id>`，前缀 `[运维告警·<来源群>]`）；未配置/格式错则吞掉
   （群聊干净，告警仍在 gateway 日志）。**真实回复走 `send()`，不受影响**。

@@ -14,6 +14,12 @@ from gateway.platforms.base import (
 logger = logging.getLogger(__name__)
 
 
+def voice_mime_type(path):
+    return {".amr": "audio/amr", ".awb": "audio/amr-wb", ".mp3": "audio/mpeg",
+            ".wav": "audio/wav", ".m4a": "audio/mp4", ".opus": "audio/opus"}.get(
+                Path(path).suffix.lower(), "audio/ogg")
+
+
 def _cache_source(cache, source, *, encoded=False, local=False, **kwargs):
     if local:
         source = Path(source).read_bytes()
