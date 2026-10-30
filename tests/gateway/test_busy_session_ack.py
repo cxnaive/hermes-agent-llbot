@@ -475,6 +475,121 @@ class TestLongRunningNotificationOwnership:
         ) is False
 
     @pytest.mark.asyncio
+    async def test_llbot_heartbeat_uses_home_channel_and_session_id(self, monkeypatch, tmp_path):
+        """The working bubble belongs in home, including subsequent edits, not the source chat."""
+        import asyncio
+        from types import SimpleNamespace
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from gateway.config import load_gateway_config
+        from gateway.run import GatewayRunner
+        from gateway.session_identity import RoutingIdentity
+        from gateway.turn_context import TurnContext
+
+        monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "0.01")
+        monkeypatch.delenv("LLBOT_HOME_CHANNEL", raising=False)
+        llbot = Platform("llbot")
+        configs = {}
+        for profile in ("a", "b"):
+            home_dir = tmp_path / profile
+            home_dir.mkdir()
+            (home_dir / "config.yaml").write_text(
+                "gateway:\n  platforms:\n    llbot:\n      enabled: true\n"
+                "      home_channel:\n        platform: llbot\n"
+                f"        chat_id: group:home-{profile}\n        thread_id: thread-{profile}\n",
+                encoding="utf-8",
+            )
+            token = set_hermes_home_override(home_dir)
+            try:
+                configs[profile] = load_gateway_config()
+            finally:
+                reset_hermes_home_override(token)
+            assert configs[profile].get_home_channel(llbot).chat_id == f"group:home-{profile}"
+
+        runner = object.__new__(GatewayRunner)
+        runner.config = configs["a"]
+        runner._primary_profile_name = "a"
+        runner._profile_configs = {"b": configs["b"]}
+        runner._running_agents = {}
+        runner._draining = runner._restart_requested = False
+        adapter = MagicMock()
+        adapter.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="hb-1"))
+
+        async def _edit_then_stop(*args, **kwargs):
+            runner._restart_requested = True
+            return SimpleNamespace(success=True)
+
+        adapter.edit_message = AsyncMock(side_effect=_edit_then_stop)
+        runner._delivery_adapter_for = lambda source: adapter
+        runner._thread_metadata_for_target = lambda platform, chat_id, thread_id, **kwargs: {"thread_id": thread_id}
+        runner._agent_activity_summary = staticmethod(lambda agent: None)
+        agent = MagicMock()
+        runner._running_agents["sess"] = agent
+        disp = MagicMock()
+        disp._display_surface_mode.return_value = "on"
+        disp.resolve_display_setting.return_value = False
+        for profile in ("a", "b", "a"):
+            runner._restart_requested = False
+            ctx = TurnContext(
+                source=SimpleNamespace(chat_id="group:source", platform=llbot, profile="a"),
+                session_key="sess", session_id=f"physical-session-{profile}",
+            )
+            ctx.source._identity = RoutingIdentity(
+                transport_profile="a", runtime_profile=profile,
+                authorization_home=tmp_path / "a", runtime_home=tmp_path / profile,
+            )
+            ctx.agent_holder[0] = agent
+            ctx._status_thread_metadata = {"thread_id": "source-thread", "reply_to_message_id": "source-message"}
+            ctx._cleanup_progress = True
+            await asyncio.wait_for(runner._run_agent_notify_long_running(disp, ctx, [None]), 5)
+            assert ctx._cleanup_msg_ids == []
+
+        targets = ["group:home-a", "group:home-b", "group:home-a"]
+        assert [call.args[0] for call in adapter.send.await_args_list] == targets
+        assert [call.args[0] for call in adapter.edit_message.await_args_list] == targets
+        for profile, call in zip(("a", "b", "a"), adapter.send.await_args_list):
+            assert f"physical-session-{profile}" in call.args[1]
+            assert "group:source" in call.args[1]
+            assert call.kwargs["metadata"]["thread_id"] == f"thread-{profile}"
+            assert "reply_to_message_id" not in call.kwargs["metadata"]
+
+    @pytest.mark.asyncio
+    async def test_llbot_heartbeat_without_home_does_not_send_to_source(self, monkeypatch):
+        import asyncio
+        from types import SimpleNamespace
+        from gateway.run import GatewayRunner
+        from gateway.turn_context import TurnContext
+
+        monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "0.01")
+        config = MagicMock()
+        config.get_home_channel.return_value = None
+        runner = object.__new__(GatewayRunner)
+        runner.config = config
+        runner._running_agents = {}
+        runner._draining = runner._restart_requested = False
+        adapter = MagicMock()
+
+        async def _send_then_stop(*args, **kwargs):
+            runner._restart_requested = True
+            return SimpleNamespace(success=True)
+
+        adapter.send = AsyncMock(side_effect=_send_then_stop)
+        runner._delivery_adapter_for = lambda source: adapter
+        runner._agent_activity_summary = staticmethod(lambda agent: None)
+        disp = MagicMock()
+        disp._display_surface_mode.return_value = "on"
+        agent = MagicMock()
+        runner._running_agents["sess"] = agent
+        ctx = TurnContext(
+            source=SimpleNamespace(chat_id="group:source", platform=Platform("llbot")),
+            session_key="sess", session_id="physical-session-123",
+        )
+        ctx.agent_holder[0] = agent
+
+        await asyncio.wait_for(runner._run_agent_notify_long_running(disp, ctx, [None]), 5)
+
+        adapter.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_restart_during_heartbeat_edit_sends_no_fallback_bubble(self, monkeypatch):
         """The guard is rechecked after the awaited edit: a restart that begins while the edit is
         in flight must not be followed by a fresh "Working" send when that edit fails (#10990)."""

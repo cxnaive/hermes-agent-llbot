@@ -7,6 +7,7 @@ not what should be persisted in conversation history.
 from __future__ import annotations
 
 import unicodedata
+import logging
 from typing import Any, Optional
 
 # Exact whole-response markers meaning "the agent intentionally chose not to
@@ -163,6 +164,7 @@ def _respect_model_silence() -> bool:
         from hermes_cli.config import cfg_get, load_config_readonly
         return bool(cfg_get(load_config_readonly(), "gateway", "respect_model_silence", default=False))
     except Exception:
+        logging.getLogger(__name__).debug("Unable to load gateway silence policy", exc_info=True)
         return False
 
 
