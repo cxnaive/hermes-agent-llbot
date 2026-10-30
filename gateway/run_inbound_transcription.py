@@ -182,6 +182,6 @@ class GatewayInboundTranscriptionMixin:
                 "words. Do not guess at the content; ask the user "
                 "to resend or type it out.]"
             )
-        # Plain quoted line: a "The user sent a voice message..." wrapper read as a meta-instruction
-        # and made the LLM comment on voice mode instead.
-        return transcript, f'"{transcript}"'
+        # A short source label identifies the spoken input without the old instructional
+        # wrapper that made the model comment on voice mode instead of answering.
+        return transcript, f'[voice transcript] "{transcript}"'

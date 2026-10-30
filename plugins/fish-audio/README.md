@@ -1,10 +1,11 @@
 # Fish Audio for Hermes
 
-Native plugin registered through `ctx.register_tts_provider()`, maintained in this Hermes fork
+Native plugin registered through `ctx.register_tts_provider()` and
+`ctx.register_transcription_provider()`, maintained in this Hermes fork
 under `plugins/fish-audio`. Enable `fish-audio` in `plugins.enabled` and choose
-`tts.provider: fish-audio`. The directory can also be installed as
-`<HERMES_HOME>/plugins/fish-audio` on another Hermes installation. Requires only Python's standard
-library and Hermes' public plugin APIs.
+`tts.provider: fish-audio` or `stt.provider: fish-audio`. The directory can also be installed as
+`<HERMES_HOME>/plugins/fish-audio` on another Hermes installation. STT uses the `httpx`
+package supplied by Hermes; TTS otherwise uses Python's standard library.
 
 Settings follow the standard plugin layout:
 
@@ -19,8 +20,14 @@ plugins:
         reference_id: YOUR_VOICE_ID
         speed: 1.0
         timeout: 120
+        transcription_model: transcribe-1-pro
+        transcription_timeout: 120
 tts:
   provider: fish-audio
+stt:
+  enabled: true
+  provider: fish-audio
+  language: ''  # auto-detect Chinese/English; overrides Hermes' default English hint
 ```
 
 Add `FISH_AUDIO_API_KEY` to the active profile's `.env`, or use the plugin's masked API Key
@@ -38,6 +45,13 @@ Docs: https://docs.fish.audio/features/text-to-speech/drama-3
 
 This version supports complete-file synthesis; Hermes handles delivery and optional chunking.
 It does not implement Fish's bidirectional WebSocket API.
+
+Fish STT uses `POST /v1/asr` with a multipart audio file and the exact
+`model: transcribe-1-pro` header. It disables speaker labels and audio-event tags for
+single-speaker voice notes; the transcript is sent into Hermes' existing inbound voice
+path. LLBot caches OneBot `record` segments before gateway STT, and a failed Fish request
+falls back to the installed local recognizer. The Fish file API accepts a language hint
+but no vocabulary or prompt field; `stt.prompt` cannot influence Fish recognition.
 
 ## Validation
 

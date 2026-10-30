@@ -1,6 +1,6 @@
 name: fish-audio
 version: 0.1.0
-description: Fish Audio speech synthesis through the native Hermes TTS provider interface.
+description: Fish Audio speech synthesis and transcription through Hermes provider interfaces.
 config_schema:
   api_key:
     type: secret
@@ -16,6 +16,15 @@ config_schema:
     default: drama-3
     choices: [drama-3, s2.1-pro, s2.1-pro-free, s2-pro, s1]
     label: Speech model
+  transcription_model:
+    type: str
+    default: transcribe-1-pro
+    choices: [transcribe-1-pro, transcribe-1]
+    label: Transcription model
+  transcription_timeout:
+    type: int
+    default: 120
+    label: Transcription request timeout in seconds
   reference_id:
     type: str
     default: ''
