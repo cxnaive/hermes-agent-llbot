@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 
 import pytest
-import yaml
+import hermes_yaml as yaml
 
 
 @pytest.fixture
@@ -83,7 +83,7 @@ def profile_scope(home, key):
 
 def test_native_stream_tool_roundtrip_preserves_a_b_a_profile_scope(tmp_path, monkeypatch, native_endpoint):
     from hermes_cli.runtime_provider import resolve_runtime_provider
-    from agent.gemini_native_adapter import GeminiNativeClient
+    from plugins.model_providers.google.native_adapter import GeminiNativeClient
     from agent.turn_api_call import _should_stream
     from run_agent import AIAgent
 
@@ -130,7 +130,7 @@ def test_native_stream_tool_roundtrip_preserves_a_b_a_profile_scope(tmp_path, mo
 
 def test_auxiliary_client_uses_native_async_wire(tmp_path, monkeypatch, native_endpoint):
     from agent.auxiliary_client import resolve_provider_client
-    from agent.gemini_native_adapter import AsyncGeminiNativeClient
+    from plugins.model_providers.google.native_adapter import AsyncGeminiNativeClient
 
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
     monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'launch'))

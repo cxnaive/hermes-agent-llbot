@@ -77,7 +77,7 @@ class TestAvailability:
 
 
     def test_generate_passes_kwargs_to_client(self, tmp_path, monkeypatch):
-        import yaml
+        import hermes_yaml as yaml
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
         (tmp_path / "config.yaml").write_text(yaml.safe_dump(
             {"image_gen": {"openai": {"base_url": "https://relay.example/v1"}}}

@@ -8,7 +8,7 @@ import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
-import yaml
+import hermes_yaml as yaml
 
 
 @pytest.fixture

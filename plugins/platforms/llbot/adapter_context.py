@@ -164,7 +164,7 @@ class ContextVoiceTranscriber:
         return note
 
     async def _load(self, adapter, segment):
-        from tools.transcription_tools import is_stt_enabled, transcribe_audio
+        from speech.transcription.transcriber import is_stt_enabled, transcribe_audio
 
         async with self._semaphore:
             if not is_stt_enabled():
@@ -184,7 +184,7 @@ class ContextVoiceTranscriber:
                     return "[voice transcript] " + json.dumps(transcript, ensure_ascii=False)
                 return "[语音: 未识别到可用文字]"
             logger.info("[LLBot] context voice STT failed; preserving the cached audio reference")
-            from tools.credential_files import to_agent_visible_cache_path
+            from terminal_backends.credential_files import to_agent_visible_cache_path
             return f"[语音: 自动转写失败，音频已缓存 {to_agent_visible_cache_path(path)}]"
 
     async def close(self):

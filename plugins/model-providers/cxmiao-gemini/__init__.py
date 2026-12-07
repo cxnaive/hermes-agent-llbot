@@ -8,9 +8,11 @@ from providers.base import OMIT_TEMPERATURE, ProviderProfile
 
 class CxmiaoGeminiProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
-        from agent.gemini_native_adapter import GeminiNativeClient
+        from plugins.model_providers.google.native_adapter import GeminiNativeClient
 
-        return GeminiNativeClient(**client_kwargs)
+        allowed = {"api_key", "base_url", "default_headers", "timeout", "http_client"}
+        kwargs = {k: v for k, v in client_kwargs.items() if k in allowed}
+        return GeminiNativeClient(**kwargs)
 
     def build_extra_body(self, **context: Any) -> dict[str, Any]:
         # Keep thinking-level translation aligned with Hermes' built-in Gemini provider.

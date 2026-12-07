@@ -9,8 +9,8 @@ from aiohttp import web
 
 from gateway.config import Platform, PlatformConfig
 from tests.gateway._plugin_adapter_loader import load_plugin_adapter
-from tools.send_message_targets import resolve_send_target
-from tools.send_message_tool import _send_to_platform, prepare_send_message_platforms
+from gateway.outbound.targets import resolve_send_target
+from gateway.outbound.send import _send_to_platform, prepare_send_message_platforms
 
 
 @pytest.fixture

@@ -129,7 +129,7 @@ def test_nested_forward_voice_is_transcribed_in_its_sender_context(monkeypatch, 
         "F": [forwarded([segment("forward", id="N")])],
         "N": [forwarded([segment("record", file="voice.amr")], name="David", uid=777)],
     }, quote=[segment("forward", id="F")])
-    with patch("tools.transcription_tools.transcribe_audio", return_value={
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value={
         "success": True, "transcript": "明天讨论 Hermes API。", "provider": "fish-audio",
     }) as transcribe:
         event = asyncio.run(route_card(adapter, route))
@@ -154,7 +154,7 @@ def test_background_voice_stt_is_context_only_and_group_isolated(monkeypatch):
         await adapter._handle_inbound_message(message("same", [segment("text", text="接着说")], addressed=True))
         return adapter.handle_message.await_args.args[0]
 
-    with patch("tools.transcription_tools.transcribe_audio", return_value={
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value={
         "success": True, "transcript": "明天再说", "provider": "fish-audio",
     }) as transcribe:
         event = asyncio.run(run())
@@ -236,7 +236,7 @@ def test_pending_voice_preserves_order_and_survives_a_short_drain_wait(monkeypat
         assert "第二条背景消息" not in second.channel_context
         assert not adapter._observed.get("group:5")
 
-    with patch("tools.transcription_tools.transcribe_audio", return_value={
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value={
         "success": True, "transcript": "现在转写完成", "provider": "fish-audio",
     }):
         asyncio.run(run())
@@ -278,7 +278,7 @@ def test_trigger_snapshot_excludes_messages_received_while_waiting(monkeypatch):
         await adapter._handle_inbound_message(message("next", [segment("text", text="继续")], addressed=True))
         assert "触发之后的消息" in adapter.handle_message.await_args.args[0].channel_context
 
-    with patch("tools.transcription_tools.transcribe_audio", return_value={
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value={
         "success": True, "transcript": "早先的语音", "provider": "fish-audio",
     }):
         asyncio.run(run())
@@ -297,7 +297,7 @@ def test_voice_failure_does_not_invent_content_or_block_the_trigger(monkeypatch,
         await adapter._handle_inbound_message(message("trigger", [segment("text", text="继续")], addressed=True))
         return adapter.handle_message.await_args.args[0]
 
-    with patch("tools.transcription_tools.transcribe_audio", return_value=result):
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value=result):
         event = asyncio.run(run())
     assert marker in event.channel_context
     assert "[voice transcript]" not in event.channel_context
@@ -308,8 +308,8 @@ def test_context_voice_respects_global_stt_disable(monkeypatch):
     adapter._resolve_record = AsyncMock()
 
     with (
-        patch("tools.transcription_tools.is_stt_enabled", return_value=False),
-        patch("tools.transcription_tools.transcribe_audio") as transcribe,
+        patch("speech.transcription.transcriber.is_stt_enabled", return_value=False),
+        patch("speech.transcription.transcriber.transcribe_audio") as transcribe,
     ):
         asyncio.run(adapter._handle_inbound_message(message("voice", [segment("record", file="v.amr")])))
     transcribe.assert_not_called()

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import transcription_audio, transcription_tools
+from speech.transcription import audio as transcription_audio, transcriber as transcription_tools
 
 
 @pytest.mark.parametrize("header,suffix", [(b"#!AMR\n", ".amr"), (b"#!AMR-WB\n", ".awb"),

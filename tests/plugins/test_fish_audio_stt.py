@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
-import yaml
+import hermes_yaml as yaml
 
 
 @pytest.fixture
@@ -86,7 +86,7 @@ def _transcribe(home, key, audio):
                                     set_multiplex_context, set_secret_scope)
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from hermes_cli.plugins import discover_plugins
-    from tools.transcription_tools import transcribe_audio
+    from speech.transcription.transcriber import transcribe_audio
 
     home_token = set_hermes_home_override(home)
     secret_token = set_secret_scope({"FISH_AUDIO_API_KEY": key}, profile_home=str(home))

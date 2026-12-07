@@ -48,16 +48,15 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict
 
-# Import the bundled provider as a real module. The memory-plugin loader
-# registers ``plugins.memory`` as a package (submodule_search_locations
-# pointing at this dir) before exec'ing any provider module, so this resolves
-# whether or not the parent was loaded first.
-from plugins.memory.supermemory import (
-    _DEFAULT_CONTAINER_TAG,
-    _SupermemoryClient,
-    _sanitize_tag,
-    SupermemoryMemoryProvider,
-)
+# Import the supermemory provider however it's installed (bundled under
+# ``plugins.memory.supermemory`` or catalog-installed under ``~/.hermes/plugins/``).
+from plugins.memory import import_provider_module as _import_supermemory
+
+_supermemory_mod = _import_supermemory("supermemory")
+_DEFAULT_CONTAINER_TAG = _supermemory_mod._DEFAULT_CONTAINER_TAG
+_SupermemoryClient = _supermemory_mod._SupermemoryClient
+_sanitize_tag = _supermemory_mod._sanitize_tag
+SupermemoryMemoryProvider = _supermemory_mod.SupermemoryMemoryProvider
 
 logger = logging.getLogger(__name__)
 

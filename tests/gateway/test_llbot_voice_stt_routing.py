@@ -57,7 +57,7 @@ def test_llbot_voice_transcript_is_labeled_before_model_input(monkeypatch):
     event = adapter.handle_message.await_args.args[0]
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = GatewayConfig(stt_enabled=True)
-    with patch("tools.transcription_tools.transcribe_audio", return_value={
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value={
         "success": True, "transcript": "你好，Hermes。", "provider": "fish-audio",
     }):
         enriched, raw_transcripts = asyncio.run(
