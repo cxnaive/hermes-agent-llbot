@@ -395,3 +395,89 @@ class TestGenerate:
         assert "example.com" not in result["image"]
         mock_save_url.assert_called_once()
 
+
+class TestResolutionTiers:
+    def test_unset_resolutions_hides_schema_param_and_keeps_1k_sizes(self, provider, tmp_path):
+        import hermes_yaml as yaml
+        from agent import image_gen_registry
+        from tools.image_generation_tool import _build_dynamic_image_schema
+
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump({"image_gen": {"provider": "openai", "model": "gpt-image-2.6-sunburst"}}),
+            encoding="utf-8",
+        )
+        image_gen_registry.register_provider(provider)
+        try:
+            assert "creative_controls" not in provider.capabilities()
+            schema = _build_dynamic_image_schema()
+            assert "resolution" not in schema["parameters"]["properties"]
+
+            fake_client = MagicMock()
+            fake_client.images.generate.return_value = _fake_response(b64=_b64_png())
+            with _patched_openai(fake_client):
+                result = provider.generate("a cat", aspect_ratio="landscape", resolution="4K")
+            assert fake_client.images.generate.call_args.kwargs["size"] == "1536x1024"
+            assert "resolution" not in result
+        finally:
+            image_gen_registry._reset_for_tests()
+
+    @pytest.mark.parametrize("resolution,aspect,expected_size", [
+        ("1K", "landscape", "1536x1024"),
+        ("1K", "square", "1024x1024"),
+        ("1K", "portrait", "1024x1536"),
+        ("2K", "landscape", "2560x1440"),
+        ("2K", "square", "2048x2048"),
+        ("2K", "portrait", "1440x2560"),
+        ("4K", "landscape", "3840x2160"),
+        ("4K", "square", "3072x3072"),
+        ("4K", "portrait", "2160x3840"),
+        (None, "square", "1024x1024"),
+        ("8K", "landscape", "1536x1024"),
+    ])
+    def test_configured_resolutions_expose_schema_and_map_sizes_through_registry(
+        self, provider, tmp_path, resolution, aspect, expected_size,
+    ):
+        import json
+        import hermes_yaml as yaml
+        from agent import image_gen_registry
+        from tools.image_generation_tool import _build_dynamic_image_schema
+        from tools.registry import registry
+
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump({
+                "image_gen": {
+                    "provider": "openai",
+                    "model": "gpt-image-2.6-sunburst",
+                    "openai": {
+                        "model": "gpt-image-2.6-sunburst",
+                        "resolutions": ["1K", "2K", "4K"],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        image_gen_registry.register_provider(provider)
+        try:
+            schema = _build_dynamic_image_schema()
+            assert "1K/2K/4K" in schema["description"]
+            res_prop = schema["parameters"]["properties"]["resolution"]
+            assert res_prop["enum"] == ["1K", "2K", "4K"]
+            assert res_prop["default"] == "1K"
+            assert "2K/4K" in res_prop["description"]
+
+            fake_client = MagicMock()
+            fake_client.images.generate.return_value = _fake_response(b64=_b64_png())
+            args = {"prompt": "a cat", "aspect_ratio": aspect}
+            if resolution is not None:
+                args["resolution"] = resolution
+            with _patched_openai(fake_client):
+                raw = registry.dispatch("image_generate", args)
+            result = json.loads(raw)
+            assert result["success"] is True
+            assert fake_client.images.generate.call_args.kwargs["size"] == expected_size
+            assert result["size"] == expected_size
+            assert result["resolution"] == (resolution if resolution in {"1K", "2K", "4K"} else "1K")
+        finally:
+            image_gen_registry._reset_for_tests()
+
+

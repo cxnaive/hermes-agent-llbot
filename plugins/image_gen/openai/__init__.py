@@ -42,6 +42,40 @@ MODELS = {
 }
 
 
+# Resolution tiers → explicit WIDTHxHEIGHT per semantic aspect. Standard OpenAI
+# endpoints default to 1K (OPENAI_SIZES); OpenAI-compatible gateways that opt in
+# via ``image_gen.openai.resolutions`` (e.g. ["1K", "2K", "4K"]) send explicit
+# pixel dimensions because some relays downgrade literal "4K" size tokens.
+_RESOLUTION_SIZES: dict[str, dict[str, str]] = {
+    "1K": {"landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536"},
+    "2K": {"landscape": "2560x1440", "square": "2048x2048", "portrait": "1440x2560"},
+    "4K": {"landscape": "3840x2160", "square": "3072x3072", "portrait": "2160x3840"},
+}
+
+
+def _configured_resolutions() -> tuple[str, ...]:
+    """Configured ``image_gen.openai.resolutions`` (e.g. ["1K", "2K", "4K"]), deduped."""
+    raw = load_image_gen_config("openai").get("resolutions")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    seen: list[str] = []
+    for item in raw:
+        tier = str(item or "").strip().upper()
+        if tier in _RESOLUTION_SIZES and tier not in seen:
+            seen.append(tier)
+    return tuple(seen)
+
+
+def _resolve_size(aspect: str, resolution: Any, allowed: tuple[str, ...]) -> tuple[str, Optional[str]]:
+    """Resolve ``(size, resolved_resolution_or_None)`` for an OpenAI image request."""
+    if not allowed:
+        return size_for(aspect), None
+    requested = str(resolution or "").strip().upper()
+    tier = requested if requested in allowed else allowed[0]
+    table = _RESOLUTION_SIZES[tier]
+    return table.get(aspect, table["square"]), tier
+
+
 def _resolve_model() -> tuple[str, dict[str, Any]]:
     return resolve_static_model(
         MODELS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai", passthrough=True)
@@ -146,7 +180,12 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
 
     def capabilities(self) -> dict[str, Any]:
         # images.edit() accepts up to 16 source images.
-        return {"modalities": ["text", "image"], "max_reference_images": 16}
+        caps: dict[str, Any] = {"modalities": ["text", "image"], "max_reference_images": 16}
+        resolutions = _configured_resolutions()
+        if resolutions:
+            caps["creative_controls"] = ["resolution"]
+            caps["resolutions"] = list(resolutions)
+        return caps
 
     def generate(
         self, prompt: str, aspect_ratio: str = DEFAULT_ASPECT_RATIO, *,
@@ -169,7 +208,7 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
         if err:
             return err
         tier_id, meta = _resolve_model()
-        size = size_for(aspect)
+        size, resolved_res = _resolve_size(aspect, kwargs.get("resolution"), _configured_resolutions())
         sources = collect_source_images(image_url, reference_image_urls, limit=16)
         is_edit = bool(sources)
         fail = error_factory("openai", aspect, model=tier_id, prompt=prompt)
@@ -208,6 +247,8 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
         if err:
             return err
         extra: dict[str, Any] = {"size": size, "quality": meta["quality"]}
+        if resolved_res is not None:
+            extra["resolution"] = resolved_res
         if getattr(first, "revised_prompt", None):
             extra["revised_prompt"] = first.revised_prompt
         return success_response(

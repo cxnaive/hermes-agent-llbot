@@ -923,6 +923,8 @@ def _active_image_capabilities() -> dict[str, Any]:
                 info["supports_upscale"] = bool(caps.get("supports_upscale"))
                 if caps.get("creative_controls"):
                     info["creative_controls"] = list(caps["creative_controls"])
+                if isinstance(caps.get("resolutions"), (list, tuple)) and caps["resolutions"]:
+                    info["resolutions"] = [str(r) for r in caps["resolutions"]]
                 if caps.get("source_image_role") == "style":
                     info["source_image_role"] = "style"
                 return info
@@ -1011,7 +1013,7 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
     """Render description AND params from the active model's capabilities; args it cannot
     honor are NOT advertised (the handler still accepts them for replay compat)."""
     base_desc = (
-        "{lead} {edit_clause}Use this rather than calling image APIs or scripts directly. "
+        "{lead} {edit_clause}{res_clause}Use this rather than calling image APIs or scripts directly. "
         "Returns the result in the `image` field — a URL or an absolute "
         "file path; reference it in your response using the current "
         "platform's file-delivery convention."
@@ -1052,10 +1054,29 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
         edit_clause = ""
     if info.get("supports_upscale"):
         properties["upscale"] = _UPSCALE_PARAM
+    res_clause = ""
     for name in info.get("creative_controls") or []:
         if name in _CREATIVE_CONTROL_PARAMS:
-            properties[name] = _CREATIVE_CONTROL_PARAMS[name]
-    return {"description": base_desc.format(lead=lead, edit_clause=edit_clause),
+            param = dict(_CREATIVE_CONTROL_PARAMS[name])
+            if name == "resolution" and info.get("resolutions"):
+                res_list = list(info["resolutions"])
+                higher = "/".join(res_list[1:])
+                param["enum"] = res_list
+                param["default"] = res_list[0]
+                if higher:
+                    res_clause = (
+                        f"Pass resolution ({'/'.join(res_list)}, default {res_list[0]}) "
+                        f"when the user requests {higher}/high-res or for detailed scenes, wallpapers, or small text. "
+                    )
+                    param["description"] = (
+                        f"Output resolution tier: {', '.join(res_list)} (default {res_list[0]}). "
+                        f"Choose {higher} when the user asks for {higher}/HD/wallpaper/poster or when "
+                        "fine detail and small text matter; higher tiers take longer."
+                    )
+                else:
+                    param["description"] = f"Output resolution tier: {res_list[0]}."
+            properties[name] = param
+    return {"description": base_desc.format(lead=lead, edit_clause=edit_clause, res_clause=res_clause),
             "parameters": {"type": "object", "properties": properties, "required": ["prompt"]}}
 
 
