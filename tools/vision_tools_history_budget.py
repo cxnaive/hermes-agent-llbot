@@ -25,6 +25,7 @@ from tools.registry import tool_error
 _DEFAULT_EMBED_TARGET_BYTES = 256 * 1024
 _MIN_EMBED_TARGET_BYTES = 64 * 1024
 _MAX_EMBED_TARGET_BYTES = 4 * 1024 * 1024
+_MAX_PROACTIVE_BASE64_BYTES = 20 * 1024 * 1024
 
 # Delegated subagents run unattended and cannot be steered mid-loop from the CLI, so they get a
 # cap by default; the main agent stays unlimited unless the user sets ``vision.max_calls_per_image``.
@@ -54,6 +55,20 @@ def resolve_embed_target_bytes() -> int:
     except (TypeError, ValueError, OverflowError):
         return _DEFAULT_EMBED_TARGET_BYTES
     return min(max(target, _MIN_EMBED_TARGET_BYTES), _MAX_EMBED_TARGET_BYTES)
+
+
+def resolve_max_base64_bytes() -> Optional[int]:
+    """Optional ``vision.max_base64_bytes`` proactive ceiling (64 KiB..20 MiB); None when unset."""
+    raw = _cfg_vision("max_base64_bytes", default=None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if limit <= 0:
+        return None
+    return min(max(limit, _MIN_EMBED_TARGET_BYTES), _MAX_PROACTIVE_BASE64_BYTES)
 
 
 def resolve_repeat_cap() -> int:

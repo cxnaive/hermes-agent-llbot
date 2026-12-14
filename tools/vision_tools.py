@@ -44,6 +44,7 @@ from tools.vision_tools_history_budget import (
     repeat_refusal as _repeat_refusal,
     resolve_repeat_cap as _resolve_repeat_cap,
     resolve_embed_target_bytes as _resolve_embed_target_bytes,
+    resolve_max_base64_bytes as _resolve_max_base64_bytes,
 )
 from tools.vision_tools_image_prep import (
     _VISION_MAX_VALIDATED_AGGREGATE_PIXELS,
@@ -905,6 +906,10 @@ async def vision_analyze_tool(
             _image_to_base64_data_url, prepared.path, mime_type=prepared.mime)
         logger.info("Image converted to base64 (%.1f KB)", len(image_data_url) / 1024)
         _scale_info: dict = {}
+        proactive_limit = _resolve_max_base64_bytes()
+        if proactive_limit is not None and len(image_data_url) > proactive_limit:
+            image_data_url = await _resize_prepared(
+                prepared, _scale_info, max_base64_bytes=proactive_limit, force_jpeg=True)
         if len(image_data_url) > _MAX_BASE64_BYTES:
             image_data_url = await _resize_prepared(prepared, _scale_info)
             if len(image_data_url) > _MAX_BASE64_BYTES:

@@ -574,6 +574,66 @@ def _accepted_mimes() -> frozenset:
     return _UNIVERSALLY_SUPPORTED_MIMES
 
 
+_MIN_PROACTIVE_BASE64_BYTES = 64 * 1024
+_MAX_PROACTIVE_BASE64_BYTES = 20 * 1024 * 1024
+
+
+def _resolve_native_max_base64_bytes() -> Optional[int]:
+    """Optional ``vision.max_base64_bytes`` proactive ceiling for inbound native attachments."""
+    try:
+        from hermes_cli.config import cfg_get, load_config  # health: allow PLC0415 -- lazy config import avoids startup cycles
+        raw = cfg_get(load_config(), "vision", "max_base64_bytes", default=None)
+    except (ImportError, OSError, ValueError):
+        return None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if limit <= 0:
+        return None
+    return min(max(limit, _MIN_PROACTIVE_BASE64_BYTES), _MAX_PROACTIVE_BASE64_BYTES)
+
+
+def _compress_to_jpeg_budget(raw: bytes, max_base64_bytes: int) -> Optional[bytes]:
+    """Re-encode *raw* as JPEG (downscaling only if needed) to fit within *max_base64_bytes*."""
+    try:
+        from PIL import Image  # health: allow PLC0415 -- Pillow is an optional soft dependency
+    except ImportError:
+        return None
+    max_raw = max(16 * 1024, ((max_base64_bytes - 32) * 3) // 4)
+    try:
+        with Image.open(BytesIO(raw)) as src:
+            if src.mode in {"RGBA", "LA"} or (src.mode == "P" and "transparency" in src.info):
+                rgba = src.convert("RGBA")
+                img = Image.new("RGB", rgba.size, (255, 255, 255))
+                img.paste(rgba, mask=rgba.split()[-1])
+            elif src.mode != "RGB":
+                img = src.convert("RGB")
+            else:
+                img = src.copy()
+    except (OSError, ValueError):
+        return None
+
+    best: Optional[bytes] = None
+    for attempt in range(5):
+        if attempt > 0:
+            new_w, new_h = max(int(img.width * 0.75), 64), max(int(img.height * 0.75), 64)
+            if (new_w, new_h) == (img.width, img.height):
+                break
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        for quality in (85, 72, 58):
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if best is None or len(data) < len(best):
+                best = data
+            if len(data) <= max_raw:
+                return data
+    return best
+
+
 def _file_to_data_url(path: Path) -> Optional[str]:
     """Encode a local image as a base64 data URL at native size (the agent retry
     loop shrinks on rejection, so lenient providers pay no silent quality tax);
@@ -603,6 +663,16 @@ def _file_to_data_url(path: Path) -> Optional[str]:
             return None
         logger.info("image_routing: transcoded %s (%s) -> image/png for provider compatibility", path.name, mime)
         raw, mime = transcoded, "image/png"
+    max_b64 = _resolve_native_max_base64_bytes()
+    estimated_b64 = ((len(raw) + 2) // 3) * 4 + len(mime) + 13
+    if max_b64 is not None and estimated_b64 > max_b64:
+        compressed = _compress_to_jpeg_budget(raw, max_b64)
+        if compressed is not None and len(compressed) < len(raw):
+            logger.info(
+                "image_routing: compressed %s (%s, %.1f KB -> image/jpeg %.1f KB) for vision.max_base64_bytes=%d",
+                path.name, mime, len(raw) / 1024, len(compressed) / 1024, max_b64,
+            )
+            raw, mime = compressed, "image/jpeg"
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
