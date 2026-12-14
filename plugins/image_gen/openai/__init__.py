@@ -115,9 +115,18 @@ def _resolve_size(
     return table.get(aspect, table["square"]), tier
 
 
-def _resolve_model() -> tuple[str, dict[str, Any]]:
+def _resolve_model(explicit: Optional[str] = None) -> tuple[str, dict[str, Any]]:
+    cleaned = explicit.strip() if isinstance(explicit, str) and explicit.strip() else None
+    if cleaned and cleaned not in MODELS:
+        cfg = load_image_gen_config()
+        top_level = cfg.get("model") if isinstance(cfg.get("model"), str) else None
+        scoped = cfg.get("openai")
+        scoped_model = scoped.get("model") if isinstance(scoped, dict) and isinstance(scoped.get("model"), str) else None
+        if cleaned == scoped_model or cleaned != top_level:
+            return cleaned, {"display": cleaned, "api_model": cleaned, "quality": None}
     return resolve_static_model(
-        MODELS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai", passthrough=True)
+        MODELS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai",
+        explicit=cleaned, passthrough=True)
 
 
 def _named_endpoint(name: str) -> tuple[str, str]:
@@ -251,7 +260,7 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
         openai, err = import_openai("openai", aspect)
         if err:
             return err
-        tier_id, meta = _resolve_model()
+        tier_id, meta = _resolve_model(explicit=kwargs.get("model"))
         size, resolved_res = _resolve_size(
             aspect, kwargs.get("resolution"), _configured_resolutions(),
             custom_size=kwargs.get("size"), allow_custom_size=_custom_size_enabled(),

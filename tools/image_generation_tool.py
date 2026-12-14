@@ -195,6 +195,58 @@ def _plugin_provider_name() -> Optional[str]:
     return configured
 
 
+def _read_selectable_image_models() -> dict[str, dict[str, str]]:
+    """Read ``image_gen.selectable_models`` from config.yaml as an ordered ``{model_id: meta}`` map."""
+    try:
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy config import avoids import-time cycles
+        cfg = load_config()
+    except Exception:
+        logger.debug("Could not read image_gen.selectable_models", exc_info=True)
+        return {}
+    section = cfg.get("image_gen") if isinstance(cfg, dict) else None
+    raw = section.get("selectable_models") if isinstance(section, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for key, val in raw.items():
+        mid = str(key or "").strip()
+        if not mid:
+            continue
+        if isinstance(val, dict):
+            entry: dict[str, str] = {}
+            if isinstance(val.get("provider"), str) and val["provider"].strip():
+                entry["provider"] = val["provider"].strip()
+            if isinstance(val.get("description"), str) and val["description"].strip():
+                entry["description"] = val["description"].strip()
+            result[mid] = entry
+        elif isinstance(val, str) and val.strip():
+            result[mid] = {"description": val.strip()}
+        else:
+            result[mid] = {}
+    return result
+
+
+def _available_selectable_models() -> dict[str, dict[str, str]]:
+    """Subset of ``image_gen.selectable_models`` whose backing plugin provider is available."""
+    selectable = _read_selectable_image_models()
+    if not selectable:
+        return {}
+    default_provider = _plugin_provider_name()
+    available: dict[str, dict[str, str]] = {}
+    for mid, meta in selectable.items():
+        pname = meta.get("provider") or default_provider
+        if not pname:
+            continue
+        try:
+            prov = _get_plugin_provider(pname)
+            if prov is not None and prov.is_available():
+                available[mid] = meta
+        except Exception:
+            logger.debug("Could not probe selectable image provider '%s'", pname, exc_info=True)
+            continue
+    return available
+
+
 def _resolve_fal_model() -> tuple:
     """Return ``(model_id, meta)`` for the configured FAL model, falling back to DEFAULT_MODEL (warned) when unknown."""
     # FAL_IMAGE_MODEL is an undocumented escape hatch (backward-compat for tests/scripts).
@@ -690,13 +742,29 @@ def _declared_controls(provider, controls: Optional[dict[str, Any]]) -> Optional
     return {name: value for name, value in controls.items() if name in declared} or None
 
 
+def _resolve_dispatch_target(requested_model: Optional[str]) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return ``(provider_name, model_id, error_json)`` for plugin dispatch."""
+    req = requested_model.strip() if isinstance(requested_model, str) and requested_model.strip() else None
+    selectable = _read_selectable_image_models()
+    if req and selectable:
+        if req not in selectable:
+            return None, None, _provider_error(
+                f"Unknown image model '{req}'. Available models: {', '.join(selectable)}.",
+                "invalid_argument",
+            )
+        return selectable[req].get("provider") or _plugin_provider_name(), req, None
+    return _plugin_provider_name(), _read_configured_image_model(), None
+
+
 def _dispatch_to_plugin_provider(
     prompt: str, aspect_ratio: str, image_url: Optional[str] = None,
     reference_image_urls: Optional[list] = None, upscale: Optional[bool] = None,
-    controls: Optional[dict[str, Any]] = None):
+    controls: Optional[dict[str, Any]] = None, requested_model: Optional[str] = None):
     """JSON result from the selected plugin provider, or ``None`` to fall through to in-tree FAL
     (provider unset / ``"fal"`` / ``"nous"``). Providers without ``upscale`` ignore it via ``**kwargs``."""
-    configured = _plugin_provider_name()
+    configured, model_to_send, target_err = _resolve_dispatch_target(requested_model)
+    if target_err is not None:
+        return target_err
     if configured is None:
         return None
     try:
@@ -719,7 +787,7 @@ def _dispatch_to_plugin_provider(
     kwargs: dict[str, Any] = {"prompt": prompt, "aspect_ratio": aspect_ratio}
     try:
         _add_provider_kwargs(kwargs, image_url, reference_image_urls, upscale,
-                             model=_read_configured_image_model(), controls=_declared_controls(provider, controls))
+                             model=model_to_send, controls=_declared_controls(provider, controls))
         result = provider.generate(**kwargs)
     except Exception as exc:
         # A TypeError from generate() predating image_url support (third-party plugin not yet
@@ -844,7 +912,8 @@ def _handle_image_generate(args, **kw):
     sources = dict(image_url=image_url, reference_image_urls=reference_image_urls,
                    upscale=upscale if isinstance(upscale, bool) else None)
     controls = {name: args[name] for name in _CREATIVE_CONTROL_PARAMS if name in args}
-    raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=controls or None, **sources)
+    raw = _dispatch_to_plugin_provider(
+        prompt, aspect_ratio, controls=controls or None, requested_model=args.get("model"), **sources)
     if raw is None:
         raw = _maybe_route_managed_model(prompt, aspect_ratio, controls=controls or None, **sources)
         if raw is not None:
@@ -927,6 +996,9 @@ def _active_image_capabilities() -> dict[str, Any]:
                     info["resolutions"] = [str(r) for r in caps["resolutions"]]
                 if caps.get("source_image_role") == "style":
                     info["source_image_role"] = "style"
+                available_models = _available_selectable_models()
+                if len(available_models) >= 2:
+                    info["selectable_models"] = available_models
                 return info
         except Exception:
             pass
@@ -1017,11 +1089,36 @@ _UPSCALE_PARAM = {
 }
 
 
+def _apply_selectable_models_schema(properties: dict[str, Any], info: dict[str, Any]) -> str:
+    """Attach the ``model`` enum parameter when 2+ selectable models are available."""
+    selectable = info.get("selectable_models")
+    if not isinstance(selectable, dict) or len(selectable) < 2:
+        return ""
+    configured_model = info.get("model")
+    default_model: str = (
+        configured_model
+        if isinstance(configured_model, str) and configured_model in selectable
+        else str(next(iter(selectable)))
+    )
+    ordered_ids: list[str] = [default_model] + [str(mid) for mid in selectable if mid != default_model]
+    details = "; ".join(
+        f"{mid} — {selectable[mid]['description']}" if selectable[mid].get("description") else mid
+        for mid in ordered_ids
+    )
+    properties["model"] = {
+        "type": "string",
+        "enum": ordered_ids,
+        "default": default_model,
+        "description": f"Image model to use (default '{default_model}'). Options: {details}",
+    }
+    return f"You may choose the model via `model` ({', '.join(ordered_ids)}; default '{default_model}'). "
+
+
 def _build_dynamic_image_schema() -> dict[str, Any]:
     """Render description AND params from the active model's capabilities; args it cannot
     honor are NOT advertised (the handler still accepts them for replay compat)."""
     base_desc = (
-        "{lead} {edit_clause}{res_clause}Use this rather than calling image APIs or scripts directly. "
+        "{lead} {edit_clause}{model_clause}{res_clause}Use this rather than calling image APIs or scripts directly. "
         "Returns the result in the `image` field — a URL or an absolute "
         "file path; reference it in your response using the current "
         "platform's file-delivery convention."
@@ -1091,8 +1188,12 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
             "You can also pass size ('WIDTHxHEIGHT', e.g. '1920x1080', '1600x1200', '3440x1440', '1440x3200') "
             "for any arbitrary resolution or custom aspect ratio (overrides aspect_ratio/resolution; max ~9.4M pixels, max side 3840). "
         )
-    return {"description": base_desc.format(lead=lead, edit_clause=edit_clause, res_clause=res_clause),
-            "parameters": {"type": "object", "properties": properties, "required": ["prompt"]}}
+    model_clause = _apply_selectable_models_schema(properties, info)
+    return {
+        "description": base_desc.format(
+            lead=lead, edit_clause=edit_clause, model_clause=model_clause, res_clause=res_clause),
+        "parameters": {"type": "object", "properties": properties, "required": ["prompt"]},
+    }
 
 
 registry.register(
@@ -1101,5 +1202,5 @@ registry.register(
     is_async=False,   # sync fal_client API to avoid "Event loop is closed" in gateway
     emoji="🎨", dynamic_schema_overrides=_build_dynamic_image_schema,
     # Advertised only for providers that support them, but always read by the handler.
-    compat_args=("image_url", "reference_image_urls", "upscale", *_CREATIVE_CONTROL_PARAMS),
+    compat_args=("image_url", "reference_image_urls", "upscale", "model", *_CREATIVE_CONTROL_PARAMS),
 )

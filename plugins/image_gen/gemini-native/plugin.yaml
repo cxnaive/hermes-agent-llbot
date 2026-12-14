@@ -1,0 +1,7 @@
+name: gemini-native
+version: 1.0.0
+description: "Gemini native generateContent image generation backend (Nano Banana 3 / Gemini Image). Supports text-to-image, reference editing, 1K/2K/4K, and custom ratios. Saves images to $HERMES_HOME/cache/generated/images/."
+author: cxnaive
+kind: backend
+requires_env:
+  - GEMINI_IMAGE_KEY
