@@ -480,4 +480,79 @@ class TestResolutionTiers:
         finally:
             image_gen_registry._reset_for_tests()
 
+    @pytest.mark.parametrize("raw_size,expected_size", [
+        ("1920x1080", "1920x1080"),
+        ("3440x1440", "3440x1440"),
+        ("1440×3200", "1440x3200"),
+        ("4096x4096", "3072x3072"),
+        ("5000x2500", "3840x1920"),
+    ])
+    def test_custom_size_overrides_aspect_and_bounds_oversized_requests(
+        self, provider, tmp_path, raw_size, expected_size,
+    ):
+        import json
+        import hermes_yaml as yaml
+        from agent import image_gen_registry
+        from tools.image_generation_tool import _build_dynamic_image_schema
+        from tools.registry import registry
+
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump({
+                "image_gen": {
+                    "provider": "openai",
+                    "model": "gpt-image-2.6-sunburst",
+                    "openai": {
+                        "model": "gpt-image-2.6-sunburst",
+                        "resolutions": ["1K", "2K", "4K"],
+                        "custom_size": True,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        image_gen_registry.register_provider(provider)
+        try:
+            schema = _build_dynamic_image_schema()
+            assert "WIDTHxHEIGHT" in schema["description"]
+            assert "size" in schema["parameters"]["properties"]
+
+            fake_client = MagicMock()
+            fake_client.images.generate.return_value = _fake_response(b64=_b64_png())
+            with _patched_openai(fake_client):
+                raw = registry.dispatch("image_generate", {
+                    "prompt": "a skyline", "aspect_ratio": "square", "resolution": "1K", "size": raw_size,
+                })
+            result = json.loads(raw)
+            assert result["success"] is True
+            assert fake_client.images.generate.call_args.kwargs["size"] == expected_size
+            assert result["size"] == expected_size
+            assert "resolution" not in result
+        finally:
+            image_gen_registry._reset_for_tests()
+
+    def test_custom_size_disabled_ignores_size_and_invalid_size_falls_back(self, provider, tmp_path):
+        import hermes_yaml as yaml
+
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump({
+                "image_gen": {"provider": "openai", "openai": {"resolutions": ["1K", "2K"]}},
+            }),
+            encoding="utf-8",
+        )
+        fake_client = MagicMock()
+        fake_client.images.generate.return_value = _fake_response(b64=_b64_png())
+        with _patched_openai(fake_client):
+            provider.generate("a cat", aspect_ratio="landscape", resolution="2K", size="1920x1080")
+        assert fake_client.images.generate.call_args.kwargs["size"] == "2560x1440"
+
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump({
+                "image_gen": {"provider": "openai", "openai": {"resolutions": ["1K", "2K"], "custom_size": True}},
+            }),
+            encoding="utf-8",
+        )
+        with _patched_openai(fake_client):
+            provider.generate("a cat", aspect_ratio="square", resolution="2K", size="not-a-size")
+        assert fake_client.images.generate.call_args.kwargs["size"] == "2048x2048"
+
 

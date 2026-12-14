@@ -967,6 +967,14 @@ _CREATIVE_CONTROL_PARAMS = {
         "type": "string", "enum": ["1K", "2K"],
         "description": "Output size: 1K (default) or 2K when small text or fine detail matters.",
     },
+    "size": {
+        "type": "string",
+        "description": (
+            "Exact output dimensions as 'WIDTHxHEIGHT' (e.g. '1920x1080', '1600x1200', '3440x1440', "
+            "'1440x3200'). Overrides aspect_ratio and resolution. Use for any custom aspect ratio or "
+            "exact pixel size (up to ~9.4M total pixels, max side 3840; oversized requests are scaled proportionally)."
+        ),
+    },
     "intensity": {
         "type": "integer", "minimum": -100, "maximum": 100,
         "description": "Style intensity, -100 muted to 100 highly stylized. 0 neutral.",
@@ -1055,7 +1063,9 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
     if info.get("supports_upscale"):
         properties["upscale"] = _UPSCALE_PARAM
     res_clause = ""
-    for name in info.get("creative_controls") or []:
+    controls = info.get("creative_controls") or []
+    has_custom_size = "size" in controls
+    for name in controls:
         if name in _CREATIVE_CONTROL_PARAMS:
             param = dict(_CREATIVE_CONTROL_PARAMS[name])
             if name == "resolution" and info.get("resolutions"):
@@ -1076,6 +1086,11 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
                 else:
                     param["description"] = f"Output resolution tier: {res_list[0]}."
             properties[name] = param
+    if has_custom_size:
+        res_clause += (
+            "You can also pass size ('WIDTHxHEIGHT', e.g. '1920x1080', '1600x1200', '3440x1440', '1440x3200') "
+            "for any arbitrary resolution or custom aspect ratio (overrides aspect_ratio/resolution; max ~9.4M pixels, max side 3840). "
+        )
     return {"description": base_desc.format(lead=lead, edit_clause=edit_clause, res_clause=res_clause),
             "parameters": {"type": "object", "properties": properties, "required": ["prompt"]}}
 

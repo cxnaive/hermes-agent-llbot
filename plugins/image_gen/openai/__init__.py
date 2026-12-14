@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.secret_scope import get_secret, get_secret_str
@@ -66,8 +68,45 @@ def _configured_resolutions() -> tuple[str, ...]:
     return tuple(seen)
 
 
-def _resolve_size(aspect: str, resolution: Any, allowed: tuple[str, ...]) -> tuple[str, Optional[str]]:
+_CUSTOM_SIZE_RE = re.compile(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$")
+_MIN_CUSTOM_SIDE = 64
+_MAX_CUSTOM_SIDE = 3840
+_MAX_CUSTOM_PIXELS = 3072 * 3072
+
+
+def _custom_size_enabled() -> bool:
+    """Whether ``image_gen.openai.custom_size`` allows arbitrary ``WIDTHxHEIGHT``."""
+    return bool(load_image_gen_config("openai").get("custom_size"))
+
+
+def _parse_custom_size(raw: Any) -> Optional[str]:
+    """Parse ``WIDTHxHEIGHT`` and proportionally bound it to ``_MAX_CUSTOM_SIDE`` / ``_MAX_CUSTOM_PIXELS``."""
+    if not isinstance(raw, str):
+        return None
+    match = _CUSTOM_SIZE_RE.match(raw)
+    if not match:
+        return None
+    w, h = int(match.group(1)), int(match.group(2))
+    if w < _MIN_CUSTOM_SIDE or h < _MIN_CUSTOM_SIDE:
+        return None
+    scale = 1.0
+    if max(w, h) > _MAX_CUSTOM_SIDE:
+        scale = min(scale, _MAX_CUSTOM_SIDE / max(w, h))
+    if w * h * scale * scale > _MAX_CUSTOM_PIXELS:
+        scale = min(scale, math.sqrt(_MAX_CUSTOM_PIXELS / (w * h)))
+    if scale < 1.0:
+        w = max(_MIN_CUSTOM_SIDE, (int(w * scale) // 16) * 16)
+        h = max(_MIN_CUSTOM_SIDE, (int(h * scale) // 16) * 16)
+    return f"{w}x{h}"
+
+
+def _resolve_size(
+    aspect: str, resolution: Any, allowed: tuple[str, ...], *,
+    custom_size: Any = None, allow_custom_size: bool = False,
+) -> tuple[str, Optional[str]]:
     """Resolve ``(size, resolved_resolution_or_None)`` for an OpenAI image request."""
+    if allow_custom_size and (explicit := _parse_custom_size(custom_size)) is not None:
+        return explicit, None
     if not allowed:
         return size_for(aspect), None
     requested = str(resolution or "").strip().upper()
@@ -181,10 +220,15 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
     def capabilities(self) -> dict[str, Any]:
         # images.edit() accepts up to 16 source images.
         caps: dict[str, Any] = {"modalities": ["text", "image"], "max_reference_images": 16}
+        controls: list[str] = []
         resolutions = _configured_resolutions()
         if resolutions:
-            caps["creative_controls"] = ["resolution"]
+            controls.append("resolution")
             caps["resolutions"] = list(resolutions)
+        if _custom_size_enabled():
+            controls.append("size")
+        if controls:
+            caps["creative_controls"] = controls
         return caps
 
     def generate(
@@ -208,7 +252,10 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
         if err:
             return err
         tier_id, meta = _resolve_model()
-        size, resolved_res = _resolve_size(aspect, kwargs.get("resolution"), _configured_resolutions())
+        size, resolved_res = _resolve_size(
+            aspect, kwargs.get("resolution"), _configured_resolutions(),
+            custom_size=kwargs.get("size"), allow_custom_size=_custom_size_enabled(),
+        )
         sources = collect_source_images(image_url, reference_image_urls, limit=16)
         is_edit = bool(sources)
         fail = error_factory("openai", aspect, model=tier_id, prompt=prompt)
