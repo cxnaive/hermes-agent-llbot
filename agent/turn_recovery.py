@@ -95,6 +95,11 @@ def _image_error_max_dimension(error: Exception) -> Optional[int]:
             return None
         max_dimension = math.isqrt(int(match.group(1))) * 32
         return max_dimension if 512 <= max_dimension <= 8000 else None
+    if "width and height must each be at most" in text:
+        match = re.search(r"at most\s*(\d{3,5})\s*pixels?", text)
+        if match:
+            max_dimension = int(match.group(1))
+            return max_dimension if 512 <= max_dimension <= 8192 else None
     if "image" not in text or "dimension" not in text or "max allowed size" not in text:
         return None
     match = re.search(r"max allowed size(?:\s+for [^:]+)?:\s*(\d{3,5})\s*pixels?", text)
@@ -104,7 +109,7 @@ def _image_error_max_dimension(error: Exception) -> Optional[int]:
         max_dimension = int(match.group(1))
     except ValueError:
         return None
-    return max_dimension if 512 <= max_dimension <= 8000 else None
+    return max_dimension if 512 <= max_dimension <= 8192 else None
 
 
 def _try_refresh_nous_paid_entitlement_credentials(agent) -> bool:

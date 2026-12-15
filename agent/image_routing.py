@@ -576,6 +576,8 @@ def _accepted_mimes() -> frozenset:
 
 _MIN_PROACTIVE_BASE64_BYTES = 64 * 1024
 _MAX_PROACTIVE_BASE64_BYTES = 20 * 1024 * 1024
+_MIN_PROACTIVE_IMAGE_DIMENSION = 256
+_MAX_PROACTIVE_IMAGE_DIMENSION = 16384
 
 
 def _resolve_native_max_base64_bytes() -> Optional[int]:
@@ -596,13 +598,43 @@ def _resolve_native_max_base64_bytes() -> Optional[int]:
     return min(max(limit, _MIN_PROACTIVE_BASE64_BYTES), _MAX_PROACTIVE_BASE64_BYTES)
 
 
-def _compress_to_jpeg_budget(raw: bytes, max_base64_bytes: int) -> Optional[bytes]:
-    """Re-encode *raw* as JPEG (downscaling only if needed) to fit within *max_base64_bytes*."""
+def _resolve_native_max_dimension() -> Optional[int]:
+    """Optional ``vision.max_image_dimension`` proactive per-side pixel cap for inbound native attachments."""
+    try:
+        from hermes_cli.config import cfg_get, load_config  # health: allow PLC0415 -- lazy config import avoids startup cycles
+        raw = cfg_get(load_config(), "vision", "max_image_dimension", default=None)
+    except (ImportError, OSError, ValueError):
+        return None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if limit <= 0:
+        return None
+    return min(max(limit, _MIN_PROACTIVE_IMAGE_DIMENSION), _MAX_PROACTIVE_IMAGE_DIMENSION)
+
+
+def _raw_exceeds_dimension(raw: bytes, max_dimension: int) -> bool:
+    """Header-only Pillow size check: True when either side exceeds *max_dimension*."""
+    try:
+        from PIL import Image  # health: allow PLC0415 -- Pillow is an optional soft dependency
+        with Image.open(BytesIO(raw)) as src:
+            return max(src.size) > max_dimension
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def _compress_to_jpeg_budget(
+    raw: bytes, max_base64_bytes: Optional[int], *, max_dimension: Optional[int] = None,
+) -> Optional[bytes]:
+    """Re-encode *raw* as JPEG (downscaling for *max_dimension* / *max_base64_bytes* as needed)."""
     try:
         from PIL import Image  # health: allow PLC0415 -- Pillow is an optional soft dependency
     except ImportError:
         return None
-    max_raw = max(16 * 1024, ((max_base64_bytes - 32) * 3) // 4)
+    max_raw = max(16 * 1024, ((max_base64_bytes - 32) * 3) // 4) if max_base64_bytes is not None else None
     try:
         with Image.open(BytesIO(raw)) as src:
             if src.mode in {"RGBA", "LA"} or (src.mode == "P" and "transparency" in src.info):
@@ -615,6 +647,12 @@ def _compress_to_jpeg_budget(raw: bytes, max_base64_bytes: int) -> Optional[byte
                 img = src.copy()
     except (OSError, ValueError):
         return None
+
+    if max_dimension is not None and max(img.width, img.height) > max_dimension:
+        ratio = max_dimension / max(img.width, img.height)
+        new_w = max(int(img.width * ratio), 64)
+        new_h = max(int(img.height * ratio), 64)
+        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
     best: Optional[bytes] = None
     for attempt in range(5):
@@ -629,7 +667,7 @@ def _compress_to_jpeg_budget(raw: bytes, max_base64_bytes: int) -> Optional[byte
             data = buf.getvalue()
             if best is None or len(data) < len(best):
                 best = data
-            if len(data) <= max_raw:
+            if max_raw is None or len(data) <= max_raw:
                 return data
     return best
 
@@ -664,13 +702,16 @@ def _file_to_data_url(path: Path) -> Optional[str]:
         logger.info("image_routing: transcoded %s (%s) -> image/png for provider compatibility", path.name, mime)
         raw, mime = transcoded, "image/png"
     max_b64 = _resolve_native_max_base64_bytes()
+    max_dim = _resolve_native_max_dimension()
     estimated_b64 = ((len(raw) + 2) // 3) * 4 + len(mime) + 13
-    if max_b64 is not None and estimated_b64 > max_b64:
-        compressed = _compress_to_jpeg_budget(raw, max_b64)
-        if compressed is not None and len(compressed) < len(raw):
+    over_bytes = max_b64 is not None and estimated_b64 > max_b64
+    over_dim = max_dim is not None and _raw_exceeds_dimension(raw, max_dim)
+    if over_bytes or over_dim:
+        compressed = _compress_to_jpeg_budget(raw, max_b64, max_dimension=max_dim)
+        if compressed is not None and (over_dim or len(compressed) < len(raw)):
             logger.info(
-                "image_routing: compressed %s (%s, %.1f KB -> image/jpeg %.1f KB) for vision.max_base64_bytes=%d",
-                path.name, mime, len(raw) / 1024, len(compressed) / 1024, max_b64,
+                "image_routing: compressed %s (%s, %.1f KB -> image/jpeg %.1f KB, max_b64=%s, max_dim=%s)",
+                path.name, mime, len(raw) / 1024, len(compressed) / 1024, max_b64, max_dim,
             )
             raw, mime = compressed, "image/jpeg"
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"

@@ -45,6 +45,7 @@ from tools.vision_tools_history_budget import (
     resolve_repeat_cap as _resolve_repeat_cap,
     resolve_embed_target_bytes as _resolve_embed_target_bytes,
     resolve_max_base64_bytes as _resolve_max_base64_bytes,
+    resolve_max_image_dimension as _resolve_max_image_dimension,
 )
 from tools.vision_tools_image_prep import (
     _VISION_MAX_VALIDATED_AGGREGATE_PIXELS,
@@ -907,9 +908,16 @@ async def vision_analyze_tool(
         logger.info("Image converted to base64 (%.1f KB)", len(image_data_url) / 1024)
         _scale_info: dict = {}
         proactive_limit = _resolve_max_base64_bytes()
-        if proactive_limit is not None and len(image_data_url) > proactive_limit:
+        proactive_dim = _resolve_max_image_dimension()
+        over_proactive_bytes = proactive_limit is not None and len(image_data_url) > proactive_limit
+        over_proactive_dim = proactive_dim is not None and await _run_encode_on_cpu_executor(
+            _image_exceeds_dimension, prepared.path, proactive_dim)
+        if over_proactive_bytes or over_proactive_dim:
             image_data_url = await _resize_prepared(
-                prepared, _scale_info, max_base64_bytes=proactive_limit, force_jpeg=True)
+                prepared, _scale_info,
+                max_base64_bytes=proactive_limit or _MAX_BASE64_BYTES,
+                max_dimension=proactive_dim,
+                force_jpeg=True)
         if len(image_data_url) > _MAX_BASE64_BYTES:
             image_data_url = await _resize_prepared(prepared, _scale_info)
             if len(image_data_url) > _MAX_BASE64_BYTES:

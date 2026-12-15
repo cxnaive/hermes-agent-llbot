@@ -26,6 +26,8 @@ _DEFAULT_EMBED_TARGET_BYTES = 256 * 1024
 _MIN_EMBED_TARGET_BYTES = 64 * 1024
 _MAX_EMBED_TARGET_BYTES = 4 * 1024 * 1024
 _MAX_PROACTIVE_BASE64_BYTES = 20 * 1024 * 1024
+_MIN_PROACTIVE_IMAGE_DIMENSION = 256
+_MAX_PROACTIVE_IMAGE_DIMENSION = 16384
 
 # Delegated subagents run unattended and cannot be steered mid-loop from the CLI, so they get a
 # cap by default; the main agent stays unlimited unless the user sets ``vision.max_calls_per_image``.
@@ -69,6 +71,20 @@ def resolve_max_base64_bytes() -> Optional[int]:
     if limit <= 0:
         return None
     return min(max(limit, _MIN_EMBED_TARGET_BYTES), _MAX_PROACTIVE_BASE64_BYTES)
+
+
+def resolve_max_image_dimension() -> Optional[int]:
+    """Optional ``vision.max_image_dimension`` proactive per-side pixel cap (256..16384); None when unset."""
+    raw = _cfg_vision("max_image_dimension", default=None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if limit <= 0:
+        return None
+    return min(max(limit, _MIN_PROACTIVE_IMAGE_DIMENSION), _MAX_PROACTIVE_IMAGE_DIMENSION)
 
 
 def resolve_repeat_cap() -> int:

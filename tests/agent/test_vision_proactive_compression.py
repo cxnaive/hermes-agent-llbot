@@ -95,3 +95,51 @@ class TestProactiveBase64Limit:
             "auxiliary": {"vision": {"provider": "custom:cxmiao-openai", "model": "deepseek-flash"}},
         }
         assert image_routing.decide_image_input_mode("custom", "deepseek-flash", cfg) == "native"
+
+    def test_deepseek_8192px_400_classifies_as_image_too_large_and_shrinks(self):
+        import base64
+        import io
+        from agent.conversation_compression_image_shrink import try_shrink_image_parts_in_messages
+        from agent.error_classifier import FailoverReason, classify_api_error
+        from agent.turn_recovery import _image_error_max_dimension
+
+        Image = pytest.importorskip("PIL.Image")
+        err = Exception(
+            "Error code: 400 - {'error': {'message': '.messages[50].content[1]: The image is too large to "
+            "process: its width and height must each be at most 8192 pixels.'}}"
+        )
+        err.status_code = 400  # type: ignore[attr-defined]
+        classified = classify_api_error(err)
+        assert classified.reason == FailoverReason.image_too_large
+        max_dim = _image_error_max_dimension(err)
+        assert max_dim == 8192
+
+        # Tall 120x9000 PNG (small byte size, over 8192px height)
+        buf = io.BytesIO()
+        Image.new("RGB", (120, 9000), (240, 240, 240)).save(buf, format="PNG")
+        data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": "read this"},
+            {"type": "image_url", "image_url": {"url": data_url}},
+        ]}]
+        assert try_shrink_image_parts_in_messages(messages, max_dimension=max_dim) is True
+        shrunk_url = messages[0]["content"][1]["image_url"]["url"]
+        _, _, b64 = shrunk_url.partition(",")
+        with Image.open(io.BytesIO(base64.b64decode(b64))) as out_img:
+            assert max(out_img.size) <= 8192
+
+    def test_file_to_data_url_proactively_clamps_tall_screenshot_by_max_dimension(self, tmp_path: Path):
+        import base64
+        import io
+
+        Image = pytest.importorskip("PIL.Image")
+        tall_path = tmp_path / "tall.png"
+        Image.new("RGB", (200, 9000), (255, 255, 255)).save(tall_path, format="PNG")
+        assert tall_path.stat().st_size < 50_000  # tiny bytes, huge height
+
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"vision": {"max_image_dimension": 7680}}))
+        url = image_routing._file_to_data_url(tall_path)
+        assert url is not None and url.startswith("data:image/jpeg;base64,")
+        _, _, b64 = url.partition(",")
+        with Image.open(io.BytesIO(base64.b64decode(b64))) as out_img:
+            assert max(out_img.size) <= 7680
