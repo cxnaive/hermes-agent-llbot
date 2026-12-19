@@ -9,7 +9,7 @@ import { PaneGroupContext } from '@/components/pane-shell/pane-visibility'
 import { registry } from '@/contrib'
 import { CHAT_HEADER_IDENTITY_AREA, type ChatHeaderIdentityContribution } from '@/lib/chat-header-identity'
 import { assistantTextPart, type ChatMessage } from '@/lib/chat-messages'
-import { simpleChatChipHostId } from '@/lib/simple-chat-chip-host'
+import { publishSimpleChatChipHost, simpleChatChipHostId } from '@/lib/simple-chat-chip-host'
 import { previewInterfaceMode } from '@/store/interface-mode'
 import { $profiles } from '@/store/profile'
 import {
@@ -72,7 +72,6 @@ function assistantMessage(id: string, text: string): ChatMessage {
 function chatProps() {
   return {
     gateway: null,
-    maxVoiceRecordingSeconds: 120,
     onAddContextRef: vi.fn(),
     onAddUrl: vi.fn(),
     onAttachDroppedItems: vi.fn(),
@@ -232,13 +231,19 @@ describe('floating chat identity chip', () => {
     $sessions.set([{ connection_id: 'local', id: 'regular-chat', message_count: 2, profile: 'research', title: 'Notes' } as never])
     renderInApp(<ChatView {...chatProps()} />)
 
+    const chip = screen.getByTestId('chat-agent-chip')
     expect(screen.getByText('research')).toBeTruthy()
+    // The floating chip stays inside the chat stage and is marked for the
+    // left-aligned placement CSS (HADESK-584) rather than the Simple band.
+    expect(chip.closest('[data-chat-surface]')).toBeTruthy()
+    expect(chip.closest('.chat-agent-chip-anchor')?.getAttribute('data-placement')).toBe('floating')
   })
 
   it('portals the chip into the Simple-mode band host', () => {
     const host = window.document.createElement('div')
     host.id = simpleChatChipHostId('test-group')
     window.document.body.append(host)
+    const unpublish = publishSimpleChatChipHost(host.id, host)
     previewInterfaceMode('simple')
 
     try {
@@ -247,6 +252,7 @@ describe('floating chat identity chip', () => {
       expect(within(host).getByTestId('chat-agent-chip')).toBeTruthy()
     } finally {
       previewInterfaceMode(null)
+      unpublish()
       host.remove()
     }
   })
